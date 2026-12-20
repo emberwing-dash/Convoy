@@ -115,7 +115,10 @@ struct RideDetailsView: View {
             .scrollIndicators(.hidden)
             // The main action stays pinned to the bottom so it's reachable without scrolling.
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                cta(ride: ride, isRideDay: isRideDay, invited: invited, organisedByYou: organisedByYou)
+                // Re-checked every 30 s so the button changes when the start window opens or the admin starts.
+                TimelineView(.periodic(from: .now, by: 30)) { _ in
+                    cta(ride: ride, isRideDay: isRideDay, invited: invited, organisedByYou: organisedByYou)
+                }
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
                     .padding(.bottom, 6)
@@ -197,9 +200,6 @@ struct RideDetailsView: View {
                 HStack(spacing: 6) {
                     Text(isPosted ? "Open to Crew" : "Post to Crew Feed")
                         .cvText(15, .semibold, inter: true)
-                    if isPosted {
-                        Circle().fill(CV.green).frame(width: 6, height: 6)
-                    }
                 }
                 Text(isPosted
                      ? (pending > 0 ? "\(pending) request\(pending == 1 ? "" : "s") waiting for you" : "Taking requests from Crew feed")
@@ -330,9 +330,7 @@ struct RideDetailsView: View {
             .font(.system(size: size, weight: weight))
             .foregroundStyle(.white)
             .frame(width: 42, height: 42)
-            .background(.ultraThinMaterial, in: Circle())
-            .environment(\.colorScheme, .dark)
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+            .liquidGlass(Circle())
             .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
     }
 
@@ -474,14 +472,28 @@ struct RideDetailsView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private func primaryCTA(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+                Text(title).cvText(16, .semibold, color: CV.onAccent, tracking: -0.17, inter: true)
+            }
+            .foregroundStyle(CV.onAccent)
+            .frame(maxWidth: .infinity).frame(height: 56)
+            .background(CV.accent, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - CTA (Locked with Countdown + Edit button  |  or  Start Ride + Edit button)
 
     @ViewBuilder
     private func cta(ride: Ride, isRideDay: Bool, invited: Bool, organisedByYou: Bool) -> some View {
-        if app.isFinished(ride) {
+        let stage = app.rideStage(ride)
+        if stage == .completed || stage == .missed {
             HStack(spacing: 10) {
-                Image(systemName: "flag.checkered").font(.system(size: 16, weight: .medium))
-                Text("Ride Completed")
+                Image(systemName: stage == .missed ? "calendar.badge.exclamationmark" : "flag.checkered").font(.system(size: 16, weight: .medium))
+                Text(stage == .missed ? "This ride didn't start" : "Ride Completed")
                     .cvText(16, .semibold, color: CV.text.opacity(0.5), tracking: -0.17, inter: true)
             }
             .frame(maxWidth: .infinity)
@@ -513,8 +525,29 @@ struct RideDetailsView: View {
             }
         } else {
             HStack(spacing: 10) {
-                if isRideDay {
-                    // Active: Start ride
+                if stage == .ridingHere {
+                    primaryCTA("Open live map", symbol: "map.fill") {
+                        ActiveRideSession.shared.markFeedSeen(); app.push(.rideNav)
+                    }
+                } else if stage == .live {
+                    // The admin started it: riders join the live map.
+                    primaryCTA(app.isRideAdmin(ride) ? "Resume ride" : "Join live ride", symbol: "location.fill") {
+                        app.startRide(id: ride.id); app.push(.rideNav)
+                    }
+                } else if stage == .waiting {
+                    // Only the admin starts a ride; until then it is never shown as live.
+                    HStack(spacing: 8) {
+                        Image(systemName: "hourglass").font(.system(size: 14, weight: .semibold))
+                        Text("Waiting for \(ride.organiser.lowercased() == "you" ? "the admin" : ride.organiser.components(separatedBy: " ").first ?? "the admin") to start")
+                            .cvText(15, .semibold, color: CV.text.opacity(0.85), inter: true)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(CV.text.opacity(0.85))
+                    .frame(maxWidth: .infinity).frame(height: 56)
+                    .background(CV.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                } else if stage == .ready {
+                    // Admin, inside the start window: Start ride
                     Button { app.startRide(id: ride.id); app.push(.rideStart) } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "play.fill").font(.system(size: 15, weight: .semibold))
@@ -534,7 +567,8 @@ struct RideDetailsView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(CV.text.opacity(0.6))
 
-                        RideCountdownView(departs: ride.departs) {
+                        // Admin: counts to when Start unlocks. Riders: counts to departure.
+                        RideCountdownView(departs: app.isRideAdmin(ride) ? ride.departs.addingTimeInterval(-AppState.rideStartWindow) : ride.departs) {
                             withAnimation { rideDayOverride = true }
                         }
                         .font(.system(size: 14, weight: .semibold))

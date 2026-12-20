@@ -7,7 +7,9 @@ import Testing
     let repo = SupabaseDiscoverRepository()
 
     @Test func seedCatalogueDecodesSuccessfully() {
-        #expect(DiscoverSeed.places.count == 490, "DiscoverSeed.places must contain all 490 places")
+        // The curated 490 are embedded; DiscoverSeed.places = those 490 + the bundled nationwide catalogue.
+        #expect(DiscoverSeed.embedded.count == 490, "DiscoverSeed.embedded must contain all 490 curated places")
+        #expect(DiscoverSeed.places.count >= DiscoverSeed.embedded.count, "Merged catalogue must include every curated place")
     }
 
     // 1. Results Genuinely Change with Origin
@@ -123,13 +125,14 @@ import Testing
 
     // 8. Stage 5A.8 Photo Enrichment & Attribution
     @Test func enrichedPhotoCoverageAndAttributionCompleteness() async throws {
-        let places = DiscoverSeed.places
+        let places = DiscoverSeed.embedded            // coverage thresholds apply to the curated 490
         #expect(places.count == 490, "Catalogue must contain all 490 places")
 
         let placesWithPhotos = places.filter { !$0.photos.isEmpty }
         #expect(placesWithPhotos.count >= 390, "Enriched catalogue must have >= 390 verified photo destinations (actual: \(placesWithPhotos.count))")
 
-        for p in placesWithPhotos {
+        // Licence and attribution rules apply to EVERY photo in the merged catalogue (curated + bundled).
+        for p in DiscoverSeed.places where !p.photos.isEmpty {
             for photo in p.photos {
                 switch photo.source {
                 case .remote(let url):

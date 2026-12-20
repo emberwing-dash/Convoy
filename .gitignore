@@ -16,3 +16,13 @@ project.xcworkspace/xcuserdata/
 # macOS
 .DS_Store
 **/.DS_Store
+
+# OSM bulk extracts (not tracked)
+/data/osm/
+/data/geonames/
+
+# Discover data-pipeline Python environment
+/.venv-discover/
+
+# Python bytecode
+__pycache__/

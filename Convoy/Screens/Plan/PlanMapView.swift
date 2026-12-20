@@ -136,9 +136,7 @@ struct PlanMapView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
-                            .background(CV.surface.opacity(0.95), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+                            .liquidGlass(Circle())
                     }
                     .buttonStyle(.plain)
                     .at(329, 600)
@@ -501,7 +499,7 @@ struct PlanMapView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(CV.text)
                 .frame(width: 32, height: 32)
-                .background(Color.white.opacity(0.08), in: Circle())
+                .liquidGlass(Circle())
         }
         .buttonStyle(.plain)
     }

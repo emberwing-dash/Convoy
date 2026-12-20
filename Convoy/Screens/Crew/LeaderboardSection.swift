@@ -81,7 +81,6 @@ struct LeaderboardSection: View {
 
     private var liveStrip: some View {
         HStack(spacing: 8) {
-            LivePulse()
             Text("Live").cvText(13, .bold, color: CV.green, inter: true)
             Text("· updates the moment a recorded ride finishes").cvText(13, color: CV.muted, inter: true).lineLimit(1).minimumScaleFactor(0.85)
             Spacer(minLength: 0)
@@ -231,18 +230,6 @@ private struct YourScoreCard: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-}
-
-private struct LivePulse: View {
-    @State private var on = false
-    var body: some View {
-        ZStack {
-            Circle().fill(CV.green.opacity(0.35)).frame(width: 14, height: 14).scaleEffect(on ? 1.2 : 0.5).opacity(on ? 0 : 1)
-            Circle().fill(CV.green).frame(width: 7, height: 7)
-        }
-        .onAppear { withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { on = true } }
-        .accessibilityHidden(true)
     }
 }
 

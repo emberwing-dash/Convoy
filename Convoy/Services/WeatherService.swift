@@ -1,7 +1,9 @@
 // WeatherService.swift
-// Live "right now" weather for the Home header, from Open-Meteo (free, no API key).
+// Live "right now" weather for the Home header, from Apple WeatherKit, falling back to Open-Meteo if WeatherKit fails.
+// Needs the WeatherKit capability on the app ID (developer portal) and the com.apple.developer.weatherkit entitlement.
 import Foundation
 import CoreLocation
+import WeatherKit
 
 struct LiveWeather: Equatable, Codable {
     let temperature: Double
@@ -130,6 +132,29 @@ final class WeatherService {
         return fallback
     }
 
+    /// Where the phone is right now. When location is allowed but no fix is cached yet (cold launch),
+    /// waits up to `timeout` seconds for a fresh one instead of falling back to another place.
+    func currentPosition(timeout: Double = 6) async -> CLLocationCoordinate2D? {
+        let status = manager.authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways else { return nil }
+        if let loc = LocationService.shared.currentLocation ?? manager.location,
+           Date().timeIntervalSince(loc.timestamp) < 30 * 60 { return loc.coordinate }
+        return await withTaskGroup(of: CLLocationCoordinate2D?.self) { group in
+            group.addTask {
+                do {
+                    for try await update in CLLocationUpdate.liveUpdates() {
+                        if let loc = update.location { return loc.coordinate }
+                    }
+                } catch {}
+                return nil
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(timeout)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? self.manager.location?.coordinate
+        }
+    }
+
     func refresh(near coord: CLLocationCoordinate2D, force: Bool = false) async {
         if !force, let lastFetch, Date().timeIntervalSince(lastFetch) < 15 * 60,
            let lc = lastCoord, abs(lc.latitude - coord.latitude) < 0.05, abs(lc.longitude - coord.longitude) < 0.05 {
@@ -138,27 +163,16 @@ final class WeatherService {
         // Rounded to ~1 km: enough for weather, and doesn't send a precise position.
         let lat = (coord.latitude * 100).rounded() / 100
         let lon = (coord.longitude * 100).rounded() / 100
-        var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
-        comps.queryItems = [
-            .init(name: "latitude", value: String(lat)),
-            .init(name: "longitude", value: String(lon)),
-            .init(name: "current", value: "temperature_2m,weather_code,is_day,apparent_temperature,wind_speed_10m"),
-            .init(name: "daily", value: "temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
-            .init(name: "forecast_days", value: "1"),
-            .init(name: "timezone", value: "auto"),
-        ]
-        guard let url = comps.url,
-              let (data, resp) = try? await URLSession.shared.data(from: url),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let decoded = try? JSONDecoder().decode(Response.self, from: data) else { return }
-        current = LiveWeather(temperature: decoded.current.temperature_2m,
-                              code: decoded.current.weather_code,
-                              isDay: decoded.current.is_day == 1,
-                              feelsLike: decoded.current.apparent_temperature,
-                              windKmh: decoded.current.wind_speed_10m,
-                              rainChance: decoded.daily?.precipitation_probability_max?.first.flatMap { $0 },
-                              high: decoded.daily?.temperature_2m_max?.first.flatMap { $0 },
-                              low: decoded.daily?.temperature_2m_min?.first.flatMap { $0 })
+        if let w = await Self.fetchWeatherKit(lat: lat, lon: lon) {
+            current = w
+            if attribution == nil, let a = try? await WeatherKit.WeatherService.shared.attribution {
+                attribution = (a.combinedMarkDarkURL, a.legalPageURL)
+            }
+        } else if let w = await Self.fetchOpenMeteo(lat: lat, lon: lon) {
+            // Fallback while WeatherKit is unavailable (capability not enabled yet, Apple outage, quota).
+            current = w
+            attribution = nil
+        } else { return }
         lastFetch = .now
         lastCoord = coord
 
@@ -172,20 +186,85 @@ final class WeatherService {
         }
     }
 
-    private struct Response: Decodable {
+    /// Weather right now at any point (place detail screens): WeatherKit, then Open-Meteo.
+    static func now(at c: Coord) async -> LiveWeather? {
+        if let w = await fetchWeatherKit(lat: c.lat, lon: c.lon) { return w }
+        return await fetchOpenMeteo(lat: c.lat, lon: c.lon)
+    }
+
+    private static func fetchWeatherKit(lat: Double, lon: Double) async -> LiveWeather? {
+        do {
+            let (now, today) = try await WeatherKit.WeatherService.shared.weather(
+                for: CLLocation(latitude: lat, longitude: lon), including: .current, .daily)
+            let day = today.forecast.first
+            return LiveWeather(temperature: now.temperature.converted(to: .celsius).value,
+                               code: Self.wmoCode(now.condition),
+                               isDay: now.isDaylight,
+                               feelsLike: now.apparentTemperature.converted(to: .celsius).value,
+                               windKmh: now.wind.speed.converted(to: .kilometersPerHour).value,
+                               rainChance: day.map { Int(($0.precipitationChance * 100).rounded()) },
+                               high: day?.highTemperature.converted(to: .celsius).value,
+                               low: day?.lowTemperature.converted(to: .celsius).value)
+        } catch {
+            #if DEBUG
+            print("[weather] WeatherKit failed, using Open-Meteo: \(error)")
+            #endif
+            return nil
+        }
+    }
+
+    /// Open-Meteo (free, no key) — used only when WeatherKit fails.
+    private static func fetchOpenMeteo(lat: Double, lon: Double) async -> LiveWeather? {
+        var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        comps.queryItems = [
+            .init(name: "latitude", value: String(lat)),
+            .init(name: "longitude", value: String(lon)),
+            .init(name: "current", value: "temperature_2m,weather_code,is_day,apparent_temperature,wind_speed_10m"),
+            .init(name: "daily", value: "temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
+            .init(name: "forecast_days", value: "1"),
+            .init(name: "timezone", value: "auto"),
+        ]
+        guard let url = comps.url,
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let d = try? JSONDecoder().decode(OpenMeteo.self, from: data) else { return nil }
+        return LiveWeather(temperature: d.current.temperature_2m, code: d.current.weather_code,
+                           isDay: d.current.is_day == 1, feelsLike: d.current.apparent_temperature,
+                           windKmh: d.current.wind_speed_10m,
+                           rainChance: d.daily?.precipitation_probability_max?.first.flatMap { $0 },
+                           high: d.daily?.temperature_2m_max?.first.flatMap { $0 },
+                           low: d.daily?.temperature_2m_min?.first.flatMap { $0 })
+    }
+
+    private struct OpenMeteo: Decodable {
         struct Current: Decodable {
-            let temperature_2m: Double
-            let weather_code: Int
-            let is_day: Int
-            let apparent_temperature: Double?
-            let wind_speed_10m: Double?
+            let temperature_2m: Double; let weather_code: Int; let is_day: Int
+            let apparent_temperature: Double?; let wind_speed_10m: Double?
         }
         struct Daily: Decodable {
-            let temperature_2m_max: [Double?]?
-            let temperature_2m_min: [Double?]?
+            let temperature_2m_max: [Double?]?; let temperature_2m_min: [Double?]?
             let precipitation_probability_max: [Int?]?
         }
-        let current: Current
-        let daily: Daily?
+        let current: Current; let daily: Daily?
+    }
+
+    /// Apple Weather mark (dark) and the legal/data-sources page, shown under the weather card as Apple requires.
+    private(set) var attribution: (mark: URL, legal: URL)?
+
+    /// WeatherKit condition → the WMO-style code LiveWeather already understands (so the card and cache stay the same).
+    static func wmoCode(_ c: WeatherCondition) -> Int {
+        switch c {
+        case .clear, .hot: return 0
+        case .mostlyClear, .breezy, .windy: return 1
+        case .partlyCloudy: return 2
+        case .mostlyCloudy, .cloudy, .blowingDust: return 3
+        case .foggy, .haze, .smoky: return 45
+        case .drizzle, .freezingDrizzle: return 51
+        case .rain, .sunShowers, .freezingRain, .sleet, .wintryMix, .hail: return 61
+        case .heavyRain: return 65
+        case .snow, .flurries, .sunFlurries, .heavySnow, .blowingSnow, .blizzard, .frigid: return 71
+        case .isolatedThunderstorms, .scatteredThunderstorms, .thunderstorms, .strongStorms, .tropicalStorm, .hurricane: return 95
+        @unknown default: return 3
+        }
     }
 }

@@ -16,6 +16,7 @@ struct JoinCodeView: View {
     @FocusState private var focused: Bool
     @State private var pollingTask: Task<Void, Never>? = nil
     @State private var showScanner = false
+    @State private var emergencyScan: EmergencyCard?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -101,12 +102,19 @@ struct JoinCodeView: View {
         .navigationBarBackButtonHidden().toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .sheet(isPresented: $showScanner) {
-            QRScannerView(isPresented: $showScanner) { scannedValue in
-                if let extracted = extractCode(from: scannedValue) {
+            QRScanSheet(isPresented: $showScanner) { scannedValue in
+                // A rider's Emergency QR scanned here: show their info (offline) instead of a ride search.
+                if case .card(let c) = EmergencyQRCodec.decode(scannedValue) {
+                    showScanner = false
+                    emergencyScan = c
+                } else if let extracted = extractCode(from: scannedValue) {
                     code = extracted
+                    Task { await searchCode() }
                 }
             }
-            .ignoresSafeArea()
+        }
+        .sheet(item: Binding(get: { emergencyScan.map { IdentifiedCard(card: $0) } }, set: { emergencyScan = $0?.card })) { item in
+            NavigationStack { ScanResultView(result: .card(item.card)) }.presentationDragIndicator(.visible)
         }
         .onAppear {
             if let idx = ProcessInfo.processInfo.arguments.firstIndex(of: "-initialJoinCode"),
@@ -183,7 +191,6 @@ struct JoinCodeView: View {
             // Header: Status badge & Code
             HStack {
                 HStack(spacing: 6) {
-                    Circle().fill(CV.green).frame(width: 6, height: 6)
                     Text("RIDE FOUND")
                         .cvText(11, .bold, color: CV.green, tracking: 1.0, inter: true)
                 }
@@ -481,3 +488,5 @@ struct JoinCodeView: View {
         }
     }
 }
+
+private struct IdentifiedCard: Identifiable { let card: EmergencyCard; let id = UUID() }

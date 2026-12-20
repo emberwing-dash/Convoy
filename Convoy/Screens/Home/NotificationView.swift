@@ -102,8 +102,7 @@ struct NotificationView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CV.text)
                     .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                    .liquidGlass(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Notification settings")

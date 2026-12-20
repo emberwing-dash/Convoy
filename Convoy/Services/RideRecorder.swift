@@ -35,6 +35,9 @@ enum RideMath {
     static let minStep = 5.0
     /// At or above this speed the rider counts as moving (≈5.4 km/h).
     static let movingSpeed = 1.5
+    /// A trustworthy device speed below this means the phone is standing still (≈3 km/h),
+    /// whatever the position drift says.
+    static let stillSpeed = 0.8
 
     struct Totals: Codable, Hashable, Sendable {
         var distanceM: Double = 0
@@ -42,6 +45,10 @@ enum RideMath {
         var maxSpeed: Double = 0      // m/s
         var last: RideFix?
         var path: [Coord] = []
+        /// Moving segments in a row; top speed needs two, so one noisy reading can't set it.
+        var movingStreak: Int? = nil
+        /// Speed of the previous moving segment (m/s); a new top speed must agree with it.
+        var lastSegmentSpeed: Double? = nil
     }
 
     /// Folds one fix into the running totals. Returns false when the fix was rejected.
@@ -58,13 +65,27 @@ enum RideMath {
         let d = prev.coord.distanceKm(to: fix.coord) * 1000
         let implied = d / dt
         guard implied <= maxPlausibleSpeed else { return false }
-        // Standing still: keep the earlier anchor so slow creeping still adds up later.
-        guard d >= max(minStep, min(fix.accuracy, prev.accuracy) * 0.5) else { return true }
+        // Standing still (keep the earlier anchor so slow creeping still adds up later):
+        // • the phone's own speed says it isn't moving, or
+        // • the position moved less than the GPS uncertainty (drift stays inside the accuracy circle;
+        //   with no device speed to confirm, a poor fix must move twice as far).
+        if let v = fix.speed, v < stillSpeed { t.movingStreak = 0; t.lastSegmentSpeed = nil; return true }
+        let uncertainty = max(fix.accuracy, prev.accuracy)
+        let needed = max(minStep, fix.speed == nil && uncertainty > 20 ? uncertainty * 2 : uncertainty)
+        guard d >= needed else { t.movingStreak = 0; t.lastSegmentSpeed = nil; return true }
 
         t.distanceM += d
-        if implied >= movingSpeed { t.movingS += dt }
-        let candidate = fix.speed ?? (dt >= 2 ? implied : 0)
-        if candidate <= maxPlausibleSpeed { t.maxSpeed = max(t.maxSpeed, candidate) }
+        let moving = implied >= movingSpeed || (fix.speed ?? 0) >= movingSpeed
+        if moving { t.movingS += dt }
+        t.movingStreak = moving ? (t.movingStreak ?? 0) + 1 : 0
+        // Segment speed: the phone's when it is plausible, else what the fixes imply.
+        let segment = fix.speed.flatMap { $0 <= maxPlausibleSpeed ? $0 : nil } ?? implied
+        if moving, (t.movingStreak ?? 0) >= 2, let prev = t.lastSegmentSpeed,
+           abs(segment - prev) <= max(3, prev * 0.5), segment <= maxPlausibleSpeed {
+            // Top speed only from readings that agree with the one before (one spike can't set it).
+            t.maxSpeed = max(t.maxSpeed, segment)
+        }
+        t.lastSegmentSpeed = moving ? segment : nil
         t.last = fix
         t.path.append(fix.coord)
         return true
@@ -269,14 +290,51 @@ final class RideRecorder {
     /// Starts measuring a ride. Re-entering navigation for the same ride keeps the earlier totals.
     func begin(rideId: UUID, title: String, startName: String, riderCount: Int, isHost: Bool) {
         if let s = session, s.rideId == rideId { return }
+        isPaused = false; lastMoveAt = nil
         session = Session(rideId: rideId, title: title, startName: startName,
                           riderCount: max(1, riderCount), isHost: isHost, startedAt: .now)
         saveSession()
     }
 
+    /// Paused by the rider: fixes are ignored, so a break adds no distance or moving time.
+    private(set) var isPaused = false
+
+    func pause() { isPaused = true; lastMoveAt = nil }
+
+    /// Speed to show on the ride screens: 0 while standing still or paused (GPS drift never shows
+    /// as speed); otherwise the phone's speed when it is trustworthy, else the speed of the last movement.
+    func liveSpeedKmh(_ l: CLLocation?, now: Date = .now) -> Int {
+        guard !isPaused, let l, let moved = lastMoveAt, now.timeIntervalSince(moved) < 8,
+              now.timeIntervalSince(l.timestamp) < 6, l.horizontalAccuracy >= 0, l.horizontalAccuracy <= RideMath.maxAccuracy
+        else { return 0 }
+        let deviceOK = l.speed >= 0 && l.speedAccuracy >= 0 && l.speedAccuracy <= 3
+        let v = deviceOK ? l.speed : lastMoveSpeed
+        guard v >= RideMath.movingSpeed, v <= RideMath.maxPlausibleSpeed else { return 0 }
+        return Int((v * 3.6).rounded())
+    }
+
+    /// Resumes recording. The next fix starts a new segment (no straight line across the break).
+    func resume() {
+        isPaused = false
+        session?.totals.last = nil
+        saveSession()
+    }
+
+    /// When the last real movement was recorded, and how fast it was (m/s). Drives the live speed.
+    private(set) var lastMoveAt: Date?
+    private(set) var lastMoveSpeed: Double = 0
+
     func ingest(_ location: CLLocation) {
-        guard session != nil else { return }
+        guard session != nil, !isPaused else { return }
+        let before = session!.totals.distanceM
+        let prevTime = session!.totals.last?.time
         if RideMath.add(RideFix(location), to: &session!.totals) {
+            let moved = session!.totals.distanceM - before
+            if moved > 0, let prevTime, (session!.totals.movingStreak ?? 0) > 0 {
+                let dt = max(1, location.timestamp.timeIntervalSince(prevTime))
+                lastMoveAt = location.timestamp
+                lastMoveSpeed = moved / dt
+            }
             unsavedFixes += 1
             if unsavedFixes >= 15 { saveSession() }
         }
@@ -287,6 +345,7 @@ final class RideRecorder {
                 participants: [RideParticipant]? = nil, stops: [RideStop]? = nil,
                 endCoord: Coord? = nil) -> RideLog? {
         guard let s = session, s.rideId == rideId else { return nil }
+        isPaused = false; lastMoveAt = nil
         let t = s.totals
         var log = RideLog(
             id: UUID(), rideId: s.rideId, title: s.title, startName: s.startName, endName: endName,

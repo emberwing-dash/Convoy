@@ -383,7 +383,7 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Convoy/Info.plist;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Convoy uses the camera for ride photos.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Convoy uses the camera for ride photos and to scan ride QR codes.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Convoy keeps your crew updated on your live position while navigating.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Convoy shows your crew where you are during a ride.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Convoy saves your ride cards to Photos.";
@@ -398,7 +398,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.joydip.ConvoyMain;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joydip.convoy.dev;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -422,7 +422,7 @@
 				EXCLUDED_SOURCE_FILE_NAMES = DiscoverMock.xcassets;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Convoy/Info.plist;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Convoy uses the camera for ride photos.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Convoy uses the camera for ride photos and to scan ride QR codes.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Convoy keeps your crew updated on your live position while navigating.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Convoy shows your crew where you are during a ride.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Convoy saves your ride cards to Photos.";
@@ -437,7 +437,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.joydip.ConvoyMain;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joydip.convoy.dev;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

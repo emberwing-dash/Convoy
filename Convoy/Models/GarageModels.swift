@@ -39,7 +39,42 @@ enum DocType: String, Codable, CaseIterable, Identifiable {
     case rc = "RC (Registration Certificate)"
     case fitness = "Fitness Certificate"
     case pollution = "Pollution Certificate"
+    case licence = "Driving Licence"
     case other = "Other"
+
+    /// Short name for cards and buttons.
+    var short: String {
+        switch self {
+        case .insurance: "Insurance"
+        case .puc: "PUC"
+        case .rc: "Registration (RC)"
+        case .fitness: "Fitness"
+        case .pollution: "Pollution"
+        case .licence: "Driving licence"
+        case .other: "Other"
+        }
+    }
+    /// What the number on this paper is called.
+    var numberLabel: String {
+        switch self {
+        case .insurance: "Policy number"
+        case .puc: "Certificate number"
+        case .rc: "RC number"
+        case .licence: "Licence number"
+        default: "Number"
+        }
+    }
+    /// Who issued it, if that's worth asking.
+    var providerLabel: String? {
+        switch self {
+        case .insurance: "Insurer"
+        case .puc: "Testing centre"
+        case .rc, .licence: "RTO"
+        default: nil
+        }
+    }
+    /// Papers that belong to the rider, not a particular bike.
+    var isRiderPaper: Bool { self == .licence }
 
     var icon: String {
         switch self {
@@ -48,6 +83,7 @@ enum DocType: String, Codable, CaseIterable, Identifiable {
         case .rc:        return "doc.fill"
         case .fitness:   return "heart.fill"
         case .pollution: return "wind"
+        case .licence:   return "person.text.rectangle.fill"
         case .other:     return "doc.text.fill"
         }
     }
@@ -59,6 +95,7 @@ enum DocType: String, Codable, CaseIterable, Identifiable {
         case .rc:        return Color(hex: 0x007AFF)
         case .fitness:   return Color(hex: 0xFF9500)
         case .pollution: return Color(hex: 0x30D158)
+        case .licence:   return Color(hex: 0xA996F0)
         case .other:     return .gray
         }
     }
@@ -72,6 +109,10 @@ struct BikeDocument: Identifiable, Hashable, Codable {
     var noExpiry: Bool = false
     var documentURL: String?
     var addedDate: Date = Date()
+    // Optional so papers saved before these existed still load.
+    var number: String?
+    var provider: String?
+    var issuedDate: Date?
 
     var daysUntilExpiry: Int? {
         guard !noExpiry, let exp = expiryDate else { return nil }
@@ -216,7 +257,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "110cc TOD (Torque on Demand) engine with i3S technology.",
         lineage: "Hero Passion Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Passion%20X-Pro%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Passion%20X-Pro%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -234,7 +275,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Dual-purpose motorcycle with 220mm ground clearance and long travel suspension.",
         lineage: "Hero Impulse Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xpulse%20200%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xpulse%20200%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -252,7 +293,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "4-valve oil-cooled engine for superior mid and top-end grunt.",
         lineage: "Hero Xpulse Lineage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xpulse%20200%204V%202021.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xpulse%20200%204V%202021.png",
         year: 2021
     ),
     CatalogBike(
@@ -270,7 +311,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Touring-oriented road version with 17-inch alloy wheels and relaxed ergonomics.",
         lineage: "Hero Tourer Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xpulse%20200T%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xpulse%20200T%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -288,7 +329,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Lightweight streetfighter with full LED lighting and inverted LCD cluster.",
         lineage: "Hero CBZ / Xtreme Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xtreme%20160R%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xtreme%20160R%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -306,7 +347,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "City-focused 200cc commuter roadster with single-channel ABS.",
         lineage: "Hero Xtreme Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xtreme%20200R%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xtreme%20200R%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -324,7 +365,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Sporty variant of the CBZ Xtreme with sharp aerodynamic wolf-eye headlamp.",
         lineage: "Hero CBZ Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Hero/Hero%20Xtreme%20Sports%202015.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Hero/Hero%20Xtreme%20Sports%202015.png",
         year: 2015
     ),
     CatalogBike(
@@ -342,7 +383,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Dual Clutch Transmission (DCT), 6-axis IMU, Apple CarPlay & touch TFT screen.",
         lineage: "Honda Africa Twin Rally DNA",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Honda/Honda%20Africa%20Twin%202022%20Adventure%20Sport%20DCT.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Honda/Honda%20Africa%20Twin%202022%20Adventure%20Sport%20DCT.png",
         year: 2022
     ),
     CatalogBike(
@@ -360,7 +401,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Oil-cooled 4-valve engine, assist & slipper clutch, Honda Selectable Torque Control.",
         lineage: "Honda CB Street Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Honda/Honda%20CB300F%202022%20DLX%20PRO.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Honda/Honda%20CB300F%202022%20DLX%20PRO.png",
         year: 2022
     ),
     CatalogBike(
@@ -378,7 +419,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Featherweight naked café racer with 41mm Showa upside-down front forks.",
         lineage: "Honda Neo Sports Café",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Honda/Honda%20CB300R%202022%20STD.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Honda/Honda%20CB300R%202022%20STD.png",
         year: 2022
     ),
     CatalogBike(
@@ -396,7 +437,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Inline-4 cylinder engine with signature cascading header pipes and Neo Sports styling.",
         lineage: "Honda CB Four Cylinder Legacy",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Honda/Honda%20CB650R%202022%20STD.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Honda/Honda%20CB650R%202022%20STD.png",
         year: 2022
     ),
     CatalogBike(
@@ -414,7 +455,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Full-fairing inline-4 middleweight supersport with HSTC traction control.",
         lineage: "Honda Fireblade / CBR Lineage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Honda/Honda%20CBR650R%202022%20STD.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Honda/Honda%20CBR650R%202022%20STD.png",
         year: 2022
     ),
     CatalogBike(
@@ -432,7 +473,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Cast-iron thumper heritage modernized with the Unit Construction Engine (UCE).",
         lineage: "Royal Enfield Bullet 1932 Legacy",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Bullet%202013.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Bullet%202013.png",
         year: 2013
     ),
     CatalogBike(
@@ -450,7 +491,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "J-series counterbalanced engine, revised chassis and optional Tripper navigation.",
         lineage: "Royal Enfield Classic Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Classic%20350%202021.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Classic%20350%202021.png",
         year: 2021
     ),
     CatalogBike(
@@ -468,7 +509,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Parallel twin 270-degree crankshaft, Harris Performance double cradle chassis.",
         lineage: "1960s British Café Racer",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Continental%20GT%20650%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Continental%20GT%20650%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -486,7 +527,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Long travel 200mm suspension, switchable ABS, Tripper navigation pod.",
         lineage: "Royal Enfield Adventure Platform",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Himalayan%202021.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Himalayan%202021.png",
         year: 2021
     ),
     CatalogBike(
@@ -504,7 +545,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Agile compact roadster chassis with 17-inch alloy wheels and sharp rake angle.",
         lineage: "Royal Enfield J-Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Hunter%20350%202022.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Hunter%20350%202022.png",
         year: 2022
     ),
     CatalogBike(
@@ -522,7 +563,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Dedicated highway cruiser platform with low seat height and relaxed ergonomics.",
         lineage: "Royal Enfield Thunderbird Lineage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Meteor%20350%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Meteor%20350%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -540,7 +581,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Urban custom cruiser with tubeless tyres, bright color scheme and ",
         lineage: "Thunderbird Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Royal%20Enfield/Royal%20Enfield%20Thunderbird%20350X%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Royal%20Enfield/Royal%20Enfield%20Thunderbird%20350X%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -558,7 +599,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Sharp European design, LED headlamp and SEP (Suzuki Eco Performance) engine.",
         lineage: "Suzuki GSX-S Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20Gixxer%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20Gixxer%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -576,7 +617,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "SOCS (Suzuki Oil Cooling System) high-efficiency liquid/oil-cooled engine.",
         lineage: "Suzuki Gixxer 250 Platform",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20Gixxer%20250%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20Gixxer%20250%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -594,7 +635,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Aerodynamic clip-on sport fairing inspired by European design trends.",
         lineage: "Suzuki Hayabusa/GSX-R DNA",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20Gixxer%20SF%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20Gixxer%20SF%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -612,7 +653,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Apex Predator inline-4 naked with 3-mode traction control and Nissin radial brakes.",
         lineage: "Suzuki GSX-R750 Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20GSX-S750%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20GSX-S750%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -630,7 +671,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Modern cruiser styling inspired by the flagship Intruder M1800R.",
         lineage: "Suzuki Intruder M1800R Lineage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20Intruder%20150%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20Intruder%20150%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -648,7 +689,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Legendary Japanese sword design reborn with GSX-R1000 K5-derived engine.",
         lineage: "1981 Hans Muth Katana Legend",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20Katana%202022.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20Katana%202022.png",
         year: 2022
     ),
     CatalogBike(
@@ -666,7 +707,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "19-inch front wheel sports adventure tourer with high ground clearance.",
         lineage: "Suzuki V-Strom Dakar DNA",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Suzuki/Suzuki%20V-Strom%20SX%202022.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Suzuki/Suzuki%20V-Strom%20SX%202022.png",
         year: 2022
     ),
     CatalogBike(
@@ -684,7 +725,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Race-tuned fuel injection (RT-Fi) with Glide Through Technology (GTT).",
         lineage: "TVS Racing Heritage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/TVS/TVS%20Apache%20RTR%20160%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/TVS/TVS%20Apache%20RTR%20160%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -702,7 +743,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Beast-inspired LED headlamps with race-derived chassis and dual disc brakes.",
         lineage: "TVS Racing RTR",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/TVS/TVS%20Apache%20RTR%20180%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/TVS/TVS%20Apache%20RTR%20180%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -720,7 +761,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Oil-cooled 4-valve combustion chamber with slipper clutch.",
         lineage: "TVS Apache Platform",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/TVS/TVS%20Apache%20RTR%20200%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/TVS/TVS%20Apache%20RTR%20200%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -738,7 +779,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Multiple ride modes (Sport/Urban/Rain), Showa adjustable suspension and SmartXonnect.",
         lineage: "TVS Racing RTR 4V",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/TVS/TVS%20Apache%20RTR%20200%204V%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/TVS/TVS%20Apache%20RTR%20200%204V%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -756,7 +797,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Dura-Life 110cc engine with Synchronized Braking Technology (SBT).",
         lineage: "TVS Commuter Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/TVS/TVS%20Radeon%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/TVS/TVS%20Radeon%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -774,7 +815,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Semi-faired aerodynamic windshield tourer with Blue Core fuel injection.",
         lineage: "Yamaha FZ / Fazer Series",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20Fazer%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20Fazer%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -792,7 +833,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Iconic muscular fuel tank, negative LCD cluster and standard single-channel ABS.",
         lineage: "Yamaha Lord of the Streets",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20FZ%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20FZ%202020.png",
         year: 2020
     ),
     CatalogBike(
@@ -810,7 +851,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Torquey 250cc oil-cooled single cylinder with dual-channel ABS.",
         lineage: "Yamaha Quarter-Liter FZ",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20FZ%2025%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20FZ%2025%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -828,7 +869,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Tough neo-retro crossover styling with round bi-functional LED headlight.",
         lineage: "Yamaha Neo-Retro Platform",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20FZ-X%202021.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20FZ-X%202021.png",
         year: 2021
     ),
     CatalogBike(
@@ -846,7 +887,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "847cc CP3 crossplane 3-cylinder engine, quickshifter and D-Mode traction control.",
         lineage: "Yamaha Dark Side of Japan",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20MT-09%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20MT-09%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -864,7 +905,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Ultra-lightweight 125cc commuter engineered for maximum city fuel economy.",
         lineage: "Yamaha Commuter Lineage",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20Saluto%20125%202019.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20Saluto%20125%202019.png",
         year: 2019
     ),
     CatalogBike(
@@ -882,7 +923,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Retro café roadster wrapping the CP3 triple motor in handcrafted brushed aluminum.",
         lineage: "Yamaha Faster Sons",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20XSR%20900%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20XSR%20900%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -900,7 +941,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Crossplane CP4 inline-4 liter-class superbike with 6-axis IMU and slide control.",
         lineage: "Yamaha MotoGP YZR-M1 DNA",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20YZF-R1%202018.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20YZF-R1%202018.png",
         year: 2018
     ),
     CatalogBike(
@@ -918,7 +959,7 @@ let popularBikesCatalog: [CatalogBike] = [
         aboutGeneration: "Variable Valve Actuation (VVA), assist & slipper clutch and Deltabox frame.",
         lineage: "Yamaha YZF Supersport Legacy",
         availableColors: ["Stock Finish"],
-        imageURL: "https://raw.githubusercontent.com/CodeBreakerYT/Convoy-dataset/HEAD/bike/Yamaha/Yamaha%20YZF-R15%20V3.0%202020.png",
+        imageURL: "https://raw.githubusercontent.com/emberwing-dash/Convoy/datasets/bike/Yamaha/Yamaha%20YZF-R15%20V3.0%202020.png",
         year: 2020
     ),
 ]
@@ -970,6 +1011,9 @@ final class GarageStore {
         services     = decode([ServiceEntry].self,    key: servicesKey)    ?? []
         accessories  = decode([AccessoryItem].self,   key: accessoriesKey) ?? []
         costs        = decode([CostEntry].self,       key: costsKey)       ?? []
+        // Bikes added from the picture library before specs shipped get them now (empty fields only).
+        let filled = bikes.map { $0.fillingMissingSpecs() }
+        if filled != bikes { bikes = filled; encode(bikes, key: bikesKey) }
         // The garage starts empty; riders add their own bikes and gear.
     }
 
@@ -1036,7 +1080,15 @@ final class GarageStore {
 
     // MARK: - Helpers
 
-    func docs(for bikeId: UUID) -> [BikeDocument]      { documents.filter { $0.bikeId == bikeId } }
+    func docs(for bikeId: UUID) -> [BikeDocument]      { documents.filter { $0.bikeId == bikeId || $0.bikeId == Self.riderPapersID } }
+    func updateDoc(_ d: BikeDocument) { if let i = documents.firstIndex(where: { $0.id == d.id }) { documents[i] = d; save() } }
+    /// Saves a paper, replacing the bike's (or the rider's) previous one of the same type.
+    func saveDoc(_ d: BikeDocument) {
+        documents.removeAll { $0.type == d.type && $0.bikeId == d.bikeId && $0.id != d.id }
+        if documents.contains(where: { $0.id == d.id }) { updateDoc(d) } else { addDoc(d) }
+    }
+    /// Papers like the driving licence belong to the rider and show on every bike.
+    static let riderPapersID = UUID(uuidString: "00000000-0000-0000-0000-00000000D1CE")!
     func services(for bikeId: UUID) -> [ServiceEntry]  { services.filter { $0.bikeId == bikeId } }
     func accessories(for bikeId: UUID) -> [AccessoryItem] { accessories.filter { $0.bikeId == bikeId } }
     func costs(for bikeId: UUID) -> [CostEntry]        { costs.filter { $0.bikeId == bikeId } }

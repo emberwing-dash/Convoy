@@ -360,6 +360,11 @@ final class MockDiscoverRepository: DiscoverRepository {
 /// For places without a calculated route or beyond feasible reach, returns nil (unavailable).
 final class MockRoutingProvider: RoutingProvider {
     func estimates(from origin: DiscoveryOrigin, to places: [DiscoverPlace]) async -> [String: RideEstimate] {
+        // Thousands of places: compute off the main thread.
+        await Task.detached(priority: .userInitiated) { Self.compute(origin, places) }.value
+    }
+
+    nonisolated private static func compute(_ origin: DiscoveryOrigin, _ places: [DiscoverPlace]) -> [String: RideEstimate] {
         var out: [String: RideEstimate] = [:]
         let isChennaiOrigin = origin.coord.distanceKm(to: Coord(lat: 13.0827, lon: 80.2707)) < 30
 

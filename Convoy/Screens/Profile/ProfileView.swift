@@ -126,8 +126,7 @@ struct ProfileView: View {
                 Button { app.push(.notificationSettings) } label: {
                     Image(systemName: "gearshape.fill").font(.system(size: 16, weight: .semibold)).foregroundStyle(CV.text)
                         .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        .liquidGlass(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Settings")
@@ -345,69 +344,37 @@ struct ProfileView: View {
 
     // MARK: - Garage
 
+    /// One quiet row in the same style as Medical ID: the Garage owns the bike pictures and details.
     private var garageCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            cardHeader(icon: "motorcycle", tint: AchievementCategory.streak.color, title: "Garage",
-                       count: garage.bikes.isEmpty ? nil : "\(garage.bikes.count)",
-                       action: garage.bikes.isEmpty ? nil : ("Manage", { app.push(.garage) }))
-            if garage.bikes.isEmpty {
-                Button { showAddBike = true } label: {
-                    HStack(spacing: 14) {
-                        Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(CV.text)
-                            .frame(width: 50, height: 50)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Add your motorcycle").cvText(16, .semibold, color: CV.text, inter: true)
-                            Text("Specs, papers, service and costs").cvText(12, color: CV.muted, inter: true)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(12)
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), style: StrokeStyle(lineWidth: 1.2, dash: [6, 5])))
+        let bikes = garage.bikes
+        let papers: [BikeDocument] = bikes.flatMap { garage.docs(for: $0.id) }
+        let expired = papers.filter(\.isExpired).count
+        let first = bikes.first
+        let subtitle: String = {
+            guard let first else { return "Add your motorcycle for specs, papers and service" }
+            let name = "\(first.make) \(first.model)"
+            return bikes.count > 1 ? "\(name) +\(bikes.count - 1) more" : name
+        }()
+        return Button { if bikes.isEmpty { showAddBike = true } else { app.push(.garage) } } label: {
+            HStack(spacing: 14) {
+                IconBadge(symbol: "motorcycle", color: GK.orange, size: 44)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(first?.nickname.map { "Garage · \($0)" } ?? "Garage").cvText(16, .semibold, color: CV.text, inter: true).lineLimit(1)
+                    Text(subtitle).cvText(12, color: CV.muted, inter: true).lineLimit(2)
                 }
-                .buttonStyle(PressScale())
-            } else {
-                let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                LazyVGrid(columns: cols, spacing: 10) {
-                    ForEach(garage.bikes.prefix(5)) { bikeTile($0) }
-                    addBikeTile
+                Spacer(minLength: 8)
+                if bikes.isEmpty {
+                    Text("ADD").cvText(10, .bold, color: GK.orange, tracking: 1.2, inter: true)
+                        .padding(.horizontal, 8).frame(height: 22).background(GK.orange.opacity(0.14), in: Capsule())
+                } else if expired > 0 {
+                    Text("\(expired) EXPIRED").cvText(10, .bold, color: CV.danger, tracking: 1.2, inter: true)
+                        .padding(.horizontal, 8).frame(height: 22).background(CV.danger.opacity(0.14), in: Capsule())
                 }
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(CV.muted)
             }
-        }
-        .padding(16)
-        .pxCard(radius: 24)
-    }
-
-    private func bikeTile(_ b: GarageBike) -> some View {
-        Button { app.push(.garage) } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                SmallBikeThumb(make: b.make, model: b.model, year: b.year, imageURL: b.imageURL)
-                    .frame(height: 64).frame(maxWidth: .infinity)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(b.make).cvText(11, .semibold, color: CV.muted, inter: true).lineLimit(1)
-                    Text(b.nickname ?? b.model).cvText(15, .bold, color: CV.text, inter: true).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(PressScale())
-    }
-
-    private var addBikeTile: some View {
-        Button { showAddBike = true } label: {
-            VStack(spacing: 8) {
-                Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(CV.text)
-                    .frame(width: 44, height: 44).background(Color.white.opacity(0.07), in: Circle())
-                Text("Add bike").cvText(13, .semibold, color: CV.muted, inter: true)
-            }
-            .frame(maxWidth: .infinity, minHeight: 150)
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), style: StrokeStyle(lineWidth: 1.2, dash: [6, 5])))
+            .padding(14)
+            .contentShape(Rectangle())
+            .pxCard(radius: 22)
         }
         .buttonStyle(PressScale())
     }
@@ -452,22 +419,36 @@ struct ProfileView: View {
 
     private func hours(_ h: Double) -> String { h < 10 ? String(format: "%.1fh", h) : "\(Int(h.rounded()))h" }
 
-    // MARK: - Medical ID (soon)
+    // MARK: - Medical ID
 
     private var medicalCard: some View {
-        HStack(spacing: 14) {
-            IconBadge(symbol: "cross.case.fill", color: AchievementCategory.social.color, size: 44)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Medical ID").cvText(16, .semibold, color: CV.text, inter: true)
-                Text("Blood group, allergies and emergency info for SOS").cvText(12, color: CV.muted, inter: true).lineLimit(2)
+        let m = SafetyStore.shared.medical
+        let summary = [m.bloodType.map { "Blood \($0)" },
+                       m.allergies.isEmpty ? nil : "\(m.allergies.count) allerg\(m.allergies.count == 1 ? "y" : "ies")",
+                       m.medications.isEmpty ? nil : "\(m.medications.count) medication\(m.medications.count == 1 ? "" : "s")"]
+            .compactMap { $0 }.joined(separator: " · ")
+        return Button { app.push(.medicalID) } label: {
+            HStack(spacing: 14) {
+                IconBadge(symbol: "heart.text.square.fill", color: Color(hex: 0xFF453A), size: 44)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Medical ID").cvText(16, .semibold, color: CV.text, inter: true)
+                    Text(summary.isEmpty ? "Add blood type and allergies for SOS" : summary)
+                        .cvText(12, color: CV.muted, inter: true).lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                if summary.isEmpty {
+                    Text("SET UP").cvText(10, .bold, color: Hue.honey, tracking: 1.2, inter: true)
+                        .padding(.horizontal, 8).frame(height: 22)
+                        .background(Hue.honey.opacity(0.14), in: Capsule())
+                }
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(CV.dim)
             }
-            Spacer(minLength: 6)
-            Text("SOON").cvText(10, .bold, color: CV.muted, tracking: 1.2, inter: true)
-                .padding(.horizontal, 8).frame(height: 22)
-                .background(Color.white.opacity(0.07), in: Capsule())
+            .padding(14)
+            .pxCard(radius: 22)
+            .contentShape(Rectangle())
         }
-        .padding(14)
-        .pxCard(radius: 22)
+        .buttonStyle(.plain)
+        .task { await SafetyStore.shared.load() }
     }
 
     // MARK: - Recent rides
@@ -519,7 +500,9 @@ struct ProfileView: View {
                 rowDivider
                 row("bell.fill", "Notifications", tint: AchievementCategory.explorer.color, trailing: app.unreadNotificationCount > 0 ? "\(app.unreadNotificationCount)" : nil) { app.push(.notifications) }
                 rowDivider
-                row("phone.fill", "Emergency contacts", tint: AchievementCategory.rides.color) { app.push(.placeholder("Emergency contacts")) }
+                row("phone.fill", "Emergency contacts", tint: AchievementCategory.rides.color) { app.push(.emergencyContacts) }
+                rowDivider
+                row("qrcode", "Emergency QR sticker", tint: Color(hex: 0xBF5AF2)) { app.push(.emergencyQR) }
                 rowDivider
                 row("lock.shield.fill", "Help & privacy", tint: AchievementCategory.group.color) { app.push(.placeholder("Help & privacy")) }
             }

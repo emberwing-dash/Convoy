@@ -89,7 +89,6 @@ struct InviteRidersSheet: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(CV.text)
                 HStack(spacing: 6) {
-                    Circle().fill(statusTint).frame(width: 6, height: 6)
                     Text(statusText).font(.system(size: 13, weight: .medium)).foregroundStyle(statusTint)
                 }
             }

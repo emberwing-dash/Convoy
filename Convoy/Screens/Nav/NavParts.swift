@@ -146,56 +146,39 @@ struct AppleMapsTopBanner: View {
     var subInstruction: String? = nil
     var onBack: (() -> Void)? = nil
 
+    /// Turn-by-turn card in the ride-screen style: the next turn large, the one after it below.
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Back button — floating above the banner, top-left
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: symbol)
+                .font(.system(size: 30, weight: .bold)).foregroundStyle(tint == .white ? .white : tint)
+                .frame(width: 64, height: 64)
+                .background(tint == .white ? CV.route : tint.opacity(0.22), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                if !distance.isEmpty {
+                    Text(distance).font(.system(size: 30, weight: .heavy, design: .rounded)).monospacedDigit()
+                        .foregroundStyle(CV.text).lineLimit(1).minimumScaleFactor(0.7)
+                }
+                Text(instruction).cvText(17, .semibold, inter: true).lineLimit(2).minimumScaleFactor(0.85)
+                if let sub = subInstruction, !sub.isEmpty {
+                    Text(sub).cvText(13, .medium, color: CV.muted, inter: true).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
             if let onBack {
-                HStack {
-                    Button(action: onBack) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(CV.text)
-                            .frame(width: 40, height: 40)
-                            .background(CV.surface.opacity(0.96), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.4), radius: 8, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
+                Button(action: onBack) {
+                    Image(systemName: "chevron.down").font(.system(size: 14, weight: .bold)).foregroundStyle(CV.muted)
+                        .frame(width: 36, height: 36).background(CV.fill.opacity(0.6), in: Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Minimise ride")
             }
-
-            // Turn-by-turn banner (unchanged)
-            HStack(alignment: .center, spacing: 14) {
-                ZStack {
-                    Circle().fill(Color.white.opacity(0.1)).frame(width: 44, height: 44)
-                    Image(systemName: symbol)
-                        .font(.system(size: 24, weight: .semibold)).foregroundStyle(tint)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    if !distance.isEmpty {
-                        Text(distance).font(.system(size: 24, weight: .bold)).foregroundStyle(CV.text)
-                    }
-                    Text(instruction).font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(CV.text).lineLimit(1)
-                    if let sub = subInstruction, !sub.isEmpty {
-                        Text(sub).font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(CV.text.opacity(0.6)).lineLimit(1)
-                    }
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 16).padding(.vertical, 14)
-            .background(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(CV.surface.opacity(0.96))
-                    .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-                    .shadow(color: Color.black.opacity(0.4), radius: 18, y: 4)
-            )
         }
-        .offset(y:-50)
-    }}
+        .padding(14)
+        .background(RideHUD.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .liquidGlass(RoundedRectangle(cornerRadius: 28, style: .continuous), interactive: false)
+        .shadow(color: .black.opacity(0.35), radius: 16, y: 4)
+    }
+}
 
 struct AppleMapsRightControls: View {
     var isTrackingUser: Bool

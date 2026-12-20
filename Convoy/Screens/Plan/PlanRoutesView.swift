@@ -57,9 +57,7 @@ struct PlanRoutesView: View {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(CV.text)
                         .frame(width: 44, height: 44)
-                        .background(CV.surface.opacity(0.82), in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.4), radius: 9, y: 6)
+                        .liquidGlass(Circle())
                 }
             }
 

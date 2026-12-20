@@ -7,6 +7,7 @@ struct CrewDetailView: View {
 
     @State private var showLeaveConfirmation = false
     @State private var memberToRemove: CrewMember?
+    @State private var copied = false
 
     private var crew: CrewGroup? {
         app.crews.first { $0.id == crewID }
@@ -23,135 +24,11 @@ struct CrewDetailView: View {
 
             if let crew {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        // MARK: header
-                        VStack(alignment: .leading, spacing: 0) {
-                            CrewAvatar(data: crew.avatarData, name: crew.name, size: 76)
-
-                            Text(crew.name)
-                                .cvText(24, .bold, color: CV.text,
-                                        tracking: -0.3, inter: true)
-                                .padding(.top, 16)
-
-                            Text("\(crew.memberCount) rider\(crew.memberCount == 1 ? "" : "s") · since \(crew.since.formatted(.dateTime.month(.wide).year()))")
-                                .cvText(13, color: CV.muted, inter: true)
-                                .padding(.top, 4)
-                        }
-                        .padding(20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(CV.accent.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                            .strokeBorder(CV.accent.opacity(0.22), lineWidth: 1))
-                        .padding(.top, 54)
-
-                        PrimaryButton(title: "Invite to crew") {
-                            app.push(.crewInvite(crew.id))
-                        }
-                        .padding(.top, 14)
-
-                        // MARK: members
-                        Text("MEMBERS · \(crew.members.count)")
-                            .cvText(12, .semibold, color: CV.text.opacity(0.5),
-                                    tracking: 0.6, inter: true)
-                            .padding(.top, 22)
-                            .padding(.leading, 4)
-
-                        VStack(spacing: 0) {
-                            ForEach(Array(crew.members.enumerated()), id: \.element.id) { i, m in
-                                HStack(spacing: 12) {
-                                    AvatarChip(data: m.avatarData, name: m.name, size: 36)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(m.name)
-                                            .cvText(16, .semibold, color: CV.text,
-                                                    inter: true)
-                                        Text(m.detail)
-                                            .cvText(13,
-                                                    color: m.pending ? CV.warning : CV.muted,
-                                                    inter: true)
-                                    }
-                                    Spacer()
-                                    if isCurrentUserAdmin && m.name != app.displayName {
-                                        Button {
-                                            memberToRemove = m
-                                        } label: {
-                                            Image(systemName: "minus.circle")
-                                                .font(.system(size: 16))
-                                                .foregroundStyle(CV.accent.opacity(0.8))
-                                                .frame(width: 32, height: 32)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .frame(height: 56)
-
-                                if i < crew.members.count - 1 {
-                                    Rectangle()
-                                        .fill(Color.white.opacity(0.07))
-                                        .frame(height: 1)
-                                        .padding(.leading, 62)
-                                }
-                            }
-                        }
-                        .background(CV.surface,
-                                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
-                        .padding(.top, 8)
-
-                        // Leave Crew button
-                        Button {
-                            showLeaveConfirmation = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "rectangle.portrait.and.arrow.right")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("Leave crew")
-                                    .cvText(14, .semibold, color: CV.danger, inter: true)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(CV.danger.opacity(0.3), lineWidth: 1))
-                        }
-                        .foregroundStyle(CV.danger)
-                        .buttonStyle(.plain)
-                        .padding(.top, 24)
-
-                        // MARK: empty hint
-                        if crew.memberCount == 1 {
-                            VStack(spacing: 0) {
-                                IconBadge(symbol: "person.3.fill", color: Hue.lavender, size: 56)
-                                    .padding(.top, 28)
-
-                                Text("No one else here yet")
-                                    .cvText(17, .bold, color: CV.text, inter: true)
-                                    .padding(.top, 14)
-
-                                Text("Share the crew code with friends who ride.")
-                                    .cvText(13, color: CV.muted, inter: true)
-                                    .padding(.top, 6)
-
-                                Button {
-                                    app.push(.crewInvite(crew.id))
-                                } label: {
-                                    Text("Invite riders")
-                                        .cvText(14, .semibold, color: CV.onAccent, inter: true)
-                                        .padding(.horizontal, 30)
-                                        .frame(height: 40)
-                                        .background(CV.accent, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.top, 16)
-                                .padding(.bottom, 28)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.25),
-                                              style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-                            .padding(.top, 18)
-                        }
+                    VStack(spacing: 0) {
+                        hero(crew).padding(.top, 70)
+                        actions(crew).padding(.top, 24)
+                        membersSection(crew).padding(.top, 30)
+                        leaveButton.padding(.top, 24)
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 40)
@@ -198,5 +75,151 @@ struct CrewDetailView: View {
         } message: {
             Text("Remove \(memberToRemove?.name ?? "this member") from \(crew?.name ?? "the crew")?")
         }
+    }
+
+    // MARK: - Sections
+
+    private func tint(_ c: CrewGroup) -> Color { c.badgeTint }
+
+    private func hero(_ crew: CrewGroup) -> some View {
+        let t = tint(crew)
+        let riders = max(crew.memberCount, 1)
+        return VStack(spacing: 0) {
+            Group {
+                if let data = crew.avatarData, let img = UIImage(data: data) {
+                    Image(uiImage: img).resizable().scaledToFill()
+                } else {
+                    Text(crew.initials).font(.system(size: 28, weight: .bold, design: .rounded)).foregroundStyle(t)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(CV.surface)
+                }
+            }
+            .frame(width: 80, height: 80)
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+
+            Text(crew.name).cvText(24, .bold, color: CV.text, tracking: -0.3, inter: true)
+                .multilineTextAlignment(.center).lineLimit(2)
+                .padding(.top, 16)
+            Text("\(riders) rider\(riders == 1 ? "" : "s") · since \(crew.since.formatted(.dateTime.month(.abbreviated).year()))\(isCurrentUserAdmin ? " · Admin" : "")")
+                .cvText(13, color: CV.muted, inter: true)
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func actions(_ crew: CrewGroup) -> some View {
+        VStack(spacing: 12) {
+            Button { app.push(.crewInvite(crew.id)) } label: {
+                Label("Invite riders", systemImage: "person.badge.plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(CV.onAccent)
+                    .frame(maxWidth: .infinity).frame(height: 48)
+                    .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(PressScale())
+
+            HStack(spacing: 0) {
+                Text("Crew code").cvText(13, color: CV.muted, inter: true)
+                Spacer()
+                Text(copied ? "Copied" : crew.code.uppercased())
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced)).tracking(0.8)
+                    .foregroundStyle(copied ? CV.success : CV.text)
+                Button { copy(crew) } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(CV.muted).frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain).padding(.leading, 6)
+                ShareLink(item: "Join my ride crew \(crew.name) on Convoy with code \(crew.code.uppercased())") {
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(CV.muted).frame(width: 36, height: 36)
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, 6).frame(height: 50)
+            .background(CV.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+        }
+    }
+
+    private func membersSection(_ crew: CrewGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("MEMBERS").cvText(12, .semibold, color: CV.muted, tracking: 1.1, inter: true)
+                Text("\(max(crew.memberCount, 1))").cvText(12, .semibold, color: CV.dim, inter: true)
+                Spacer()
+            }
+            .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                if crew.members.isEmpty {
+                    memberRow(name: app.displayName, detail: "You", avatar: app.avatarImageData, isYou: true, pending: false, removable: nil)
+                } else {
+                    ForEach(Array(crew.members.enumerated()), id: \.element.id) { i, m in
+                        if i > 0 { Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1).padding(.leading, 66) }
+                        let you = m.name == app.displayName
+                        memberRow(name: m.name, detail: m.detail, avatar: m.avatarData, isYou: you, pending: m.pending,
+                                  removable: (isCurrentUserAdmin && !you) ? m : nil)
+                    }
+                }
+            }
+            .background(CV.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+        }
+    }
+
+    private func memberRow(name: String, detail: String, avatar: Data?, isYou: Bool, pending: Bool, removable: CrewMember?) -> some View {
+        HStack(spacing: 12) {
+            AvatarChip(data: avatar, name: name, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(name).cvText(15, .semibold, color: CV.text, inter: true).lineLimit(1)
+                    if isYou && detail != "You" {
+                        Text("(you)").cvText(13, color: CV.dim, inter: true)
+                    }
+                }
+                HStack(spacing: 4) {
+                    if pending { Image(systemName: "hourglass").font(.system(size: 9)).foregroundStyle(CV.warning) }
+                    Text(pending ? "Invite pending" : detail)
+                        .cvText(12, color: pending ? CV.warning : CV.muted, inter: true)
+                }
+            }
+            Spacer()
+            if let m = removable {
+                Menu {
+                    Button("Remove from crew", systemImage: "person.fill.xmark", role: .destructive) { memberToRemove = m }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).foregroundStyle(CV.muted)
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+    }
+
+    private var leaveButton: some View {
+        Button { showLeaveConfirmation = true } label: {
+            Text("Leave crew").cvText(15, .semibold, color: CV.danger, inter: true)
+                .frame(maxWidth: .infinity).frame(height: 44)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func copy(_ crew: CrewGroup) {
+        UIPasteboard.general.string = crew.code
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        withAnimation(.snappy) { copied = true }
+        Task { try? await Task.sleep(for: .seconds(1.6)); withAnimation(.snappy) { copied = false } }
+    }
+}
+
+extension CrewGroup {
+    /// Stable per-crew colour so a crew looks the same in the list and on its page.
+    var badgeTint: Color {
+        let tints: [Color] = [Hue.ember, Hue.sky, Hue.sage, Hue.lavender, Hue.rose, Hue.honey, Hue.teal, Hue.periwinkle]
+        let h = id.uuidString.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0x7fffffff }
+        return tints[h % tints.count]
+    }
+    var initials: String {
+        name.split(separator: " ").prefix(2).compactMap { $0.first.map(String.init) }.joined().uppercased()
     }
 }

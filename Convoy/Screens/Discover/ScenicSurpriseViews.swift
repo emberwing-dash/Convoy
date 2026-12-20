@@ -173,71 +173,6 @@ struct ScenicCollectionView: View {
     }
 }
 
-// MARK: - D12 · Surprise me · choose mode
-
-struct SurpriseModeView: View {
-    @Environment(AppState.self) private var app
-    private var store: DiscoverStore { .shared }
-    @AppStorage("discover.surpriseMode") private var modeRaw = SurpriseMode.mixed.rawValue
-    @State private var pickingOrigin = false
-
-    var body: some View {
-        let mode = SurpriseMode(rawValue: modeRaw) ?? .mixed
-        VStack(alignment: .leading, spacing: 0) {
-                CircleBackButton(symbol: "xmark") { app.pop() }.padding(.bottom, 26)
-                Label("SURPRISE ME", systemImage: "sparkles").cvText(12, .semibold, color: CV.accentLight, tracking: 0.6, inter: true)
-                Text("Where should we\ntake you?").cvText(32, .bold, tracking: -0.6, inter: true).padding(.top, 8)
-                Text("Swipe through places and routes you might not have found. Save what you like — skips teach it what to show less.")
-                    .cvText(15, color: CV.text.opacity(0.75), lineHeight: 21, inter: true).padding(.top, 10)
-                VStack(spacing: 0) {
-                    ForEach(SurpriseMode.allCases) { m in
-                        ListRow(symbol: m.symbol, title: m.title, subtitle: subtitle(m)) { modeRaw = m.rawValue } trailing: {
-                            if m == mode { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(CV.accent) }
-                        }
-                        .padding(.horizontal, 14)
-                        .opacity(needsOrigin(m) ? 0.45 : 1)
-                        .disabled(needsOrigin(m))
-                    }
-                }
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(CV.glassStroke, lineWidth: 1))
-                .padding(.top, 24)
-                Spacer(minLength: 16)
-                HStack(spacing: 6) {
-                    Image(systemName: "location.fill").font(.system(size: 11))
-                    Text(store.origin == nil ? "No start chosen — Anywhere works without one" : "Starting from \(store.originName)")
-                        .cvText(13, color: CV.muted, inter: true)
-                    Button(store.origin == nil ? "Choose" : "Change") { pickingOrigin = true }.cvText(13, .semibold, color: CV.accent, inter: true)
-                }
-                .foregroundStyle(CV.muted).padding(.bottom, 14)
-                DiscoverButton(title: "Start swiping") { app.push(.surpriseFeed(needsOrigin(mode) ? .anywhere : mode)) }
-        }
-        .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
-        .background {
-            LandingArt(assets: ["discover_surprise", "dm_key"], fallback: .surprise).opacity(0.35)
-                .overlay(LinearGradient(colors: [CV.bg.opacity(0.6), CV.bg.opacity(0.95)], startPoint: .top, endPoint: .bottom))
-                .background(CV.bg)
-                .ignoresSafeArea()
-        }
-        .toolbar(.hidden, for: .navigationBar)
-        .originPicker(isPresented: $pickingOrigin)
-    }
-
-    private func needsOrigin(_ m: SurpriseMode) -> Bool { m != .anywhere && store.origin == nil }
-
-    private func subtitle(_ m: SurpriseMode) -> String {
-        let from = store.origin.map { " from \($0.name.components(separatedBy: ",")[0])" } ?? ""
-        return switch m {
-        case .nearMe: "Day rides within 150 km\(from)"
-        case .anywhere: "All of India · famous and far"
-        case .scenic: "Views, lakes and forest roads"
-        case .weekend: "1–2 day trips\(from)"
-        case .mixed: "A bit of everything · recommended"
-        }
-    }
-}
-
 // MARK: - D13 · Surprise me · feed
 
 struct SurpriseFeedView: View {
@@ -248,6 +183,7 @@ struct SurpriseFeedView: View {
     @State private var items: [DiscoverItem] = []
     @State private var current: String?
     @State private var toast: (text: String, undo: () -> Void)?
+    @State private var pickingOrigin = false
 
     init(mode: SurpriseMode) { _mode = State(initialValue: mode) }
 
@@ -258,7 +194,7 @@ struct SurpriseFeedView: View {
                 VStack {
                     Spacer()
                     DiscoverStateView(symbol: "sparkles", title: store.phase == .loading ? "Finding somewhere new…" : "You've seen everything here",
-                                      message: "Try another mode, or come back later — skipped places return after 30 days.",
+                                      message: "Pick another mode above, or come back later — skipped places return after 30 days.",
                                       primary: ("Try Anywhere", { mode = .anywhere; reload() }))
                     Spacer()
                 }
@@ -288,87 +224,133 @@ struct SurpriseFeedView: View {
         current = items.first?.id
     }
 
+    /// Close button, then the modes as glass chips: picking one reloads the feed right here.
     private var topBar: some View {
-        VStack(spacing: 12) {
-            HStack {
-                CircleBackButton(symbol: "xmark") { app.pop() }
-                Spacer()
-                Menu {
-                    ForEach(SurpriseMode.allCases.filter { $0 == .anywhere || store.origin != nil }) { m in
-                        Button { mode = m; reload() } label: { Label(m.title, systemImage: m.symbol) }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: mode.symbol).font(.system(size: 11, weight: .semibold))
-                        Text(mode.title).cvText(13, .semibold, inter: true)
-                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(CV.text).padding(.horizontal, 12).frame(height: 34).background(.black.opacity(0.5), in: Capsule())
+        VStack(alignment: .leading, spacing: 10) {
+            ZStack {
+                HStack {
+                    CircleBackButton(symbol: "xmark") { app.pop() }
+                    Spacer()
                 }
-                Spacer()
-                Color.clear.frame(width: 44, height: 44)
+                modeMenu
             }
             if let toast {
                 HStack(spacing: 10) {
-                    Image(systemName: "bookmark.fill")
-                    Text(toast.text).cvText(14, .semibold, color: CV.onAccent, inter: true)
-                    Button("Undo") { toast.undo(); self.toast = nil }.cvText(14, .semibold, color: CV.accent, inter: true)
+                    Image(systemName: "bookmark.fill").foregroundStyle(Hue.honey)
+                    Text(toast.text).cvText(14, .semibold, color: CV.text, inter: true)
+                    Button("Undo") { toast.undo(); self.toast = nil }.cvText(14, .bold, color: Hue.honey, inter: true)
                 }
-                .foregroundStyle(CV.onAccent).padding(.horizontal, 16).frame(height: 42).background(CV.accent, in: Capsule())
+                .padding(.horizontal, 16).frame(height: 42).liquidGlass(Capsule())
+                .frame(maxWidth: .infinity)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .padding(.horizontal, 20).padding(.top, 8)
         .animation(.snappy, value: toast?.text)
+        .originPicker(isPresented: $pickingOrigin)
+    }
+
+    /// One glass capsule showing the current mode; tapping it drops down the list of modes.
+    private var modeMenu: some View {
+        Menu {
+            Picker("Mode", selection: Binding(get: { mode }, set: { pick($0) })) {
+                ForEach([SurpriseMode.mixed, .nearMe, .scenic, .weekend, .anywhere]) { m in
+                    Label(m.title, systemImage: m.symbol).tag(m)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: mode.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(Hue.honey)
+                Text(mode.title).cvText(15, .semibold, color: CV.text, inter: true)
+                    .contentTransition(.opacity)
+                Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)).foregroundStyle(CV.text.opacity(0.7))
+            }
+            .padding(.horizontal, 18).frame(height: 44)
+            .liquidGlass(Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .menuOrder(.fixed)
+        .animation(.snappy, value: mode)
+    }
+
+    private func pick(_ m: SurpriseMode) {
+        if m != .anywhere && store.origin == nil { pickingOrigin = true; return }
+        guard m != mode else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        mode = m
+        UserDefaults.standard.set(m.rawValue, forKey: "discover.surpriseMode")
+        reload()
     }
 
     @ViewBuilder private func page(_ item: DiscoverItem) -> some View {
-        let (photo, coord, kind, title, subtitle, line, saved): (PhotoRef?, Coord, String, String, String, String, Bool) = switch item {
-        case .place(let p): (p.photos.first, p.coord, "Place · \(p.category.label)", p.name, p.region, store.rideLine(p) + fromText, app.isSaved(p))
-        case .route(let r): (r.photos.first, r.end.coord, "Route · \(r.tags.first ?? "Road")", r.title, r.fromTo, r.rowLine, app.isSaved(r))
+        let (photo, coord, kind, symbol, title, subtitle, line, saved): (PhotoRef?, Coord, String, String, String, String, String, Bool) = switch item {
+        case .place(let p): (p.photos.first, p.coord, p.category.label, p.category.symbol, p.name, p.region, store.rideLine(p) + fromText, app.isSaved(p))
+        case .route(let r): (r.photos.first, r.end.coord, "Route", "point.topleft.down.to.point.bottomright.curvepath.fill", r.title, r.fromTo, r.rowLine, app.isSaved(r))
         }
-        ZStack(alignment: .bottomLeading) {
-            DiscoverImage(photo: photo, coord: coord).ignoresSafeArea()
-            LinearGradient(colors: [.black.opacity(0.5), .clear, .clear, .black.opacity(0.9)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let credit = photo?.credit, !credit.isEmpty { Attribution(text: credit).padding(.bottom, 4) }
-                        PhotoTag(text: kind)
-                        Text(title).cvText(30, .bold, tracking: -0.5, inter: true).lineLimit(2)
-                        Text(subtitle).cvText(15, color: CV.text.opacity(0.8), inter: true)
-                        Label(line, systemImage: "motorcycle").font(.system(size: 14, weight: .semibold)).foregroundStyle(CV.text)
+        ZStack(alignment: .bottom) {
+            DiscoverImage(photo: photo, coord: coord, thumbWidth: 960).ignoresSafeArea()
+            LinearGradient(stops: [.init(color: .black.opacity(0.55), location: 0), .init(color: .clear, location: 0.22),
+                                   .init(color: .clear, location: 0.45), .init(color: .black.opacity(0.92), location: 1)],
+                           startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(kind, systemImage: symbol)
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(CV.text)
+                            .padding(.horizontal, 10).frame(height: 26).liquidGlass(Capsule(), interactive: false)
+                        Text(title).cvText(32, .bold, tracking: -0.6, inter: true).lineLimit(2).minimumScaleFactor(0.8)
+                        Text(subtitle).cvText(15, color: CV.text.opacity(0.8), inter: true).lineLimit(1)
+                        HStack(spacing: 6) {
+                            Image(systemName: "motorcycle").font(.system(size: 12, weight: .semibold)).foregroundStyle(Hue.sky)
+                            Text(line).cvText(14, .semibold, color: CV.text, inter: true).lineLimit(1)
+                        }
                         if let why = store.reason(for: item) {
-                            Label(why, systemImage: "sparkles").font(.system(size: 12)).foregroundStyle(CV.text.opacity(0.7))
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles").font(.system(size: 11)).foregroundStyle(Hue.honey)
+                                Text(why).cvText(12, color: CV.text.opacity(0.75), inter: true).lineLimit(1)
+                            }
                         }
                     }
-                    Spacer(minLength: 12)
-                    VStack(spacing: 14) {
-                        rail(saved ? "bookmark.fill" : "bookmark", saved ? "Saved" : "Save") { save(item) }
-                        ShareLink(item: "\(title) — \(subtitle) on Convoy") { railLabel("square.and.arrow.up", "Share") }
-                        rail("shuffle", "Shuffle") { seed &+= 1; reload() }
+                    Spacer(minLength: 0)
+                    VStack(spacing: 12) {
+                        rail(saved ? "bookmark.fill" : "bookmark", tint: saved ? Hue.honey : CV.text) { save(item) }
+                            .accessibilityLabel(saved ? "Saved" : "Save")
+                        ShareLink(item: "\(title) — \(subtitle) on Convoy") { railIcon("square.and.arrow.up", tint: CV.text) }
+                            .accessibilityLabel("Share")
+                        rail("shuffle", tint: CV.text) { seed &+= 1; reload() }.accessibilityLabel("Shuffle")
                     }
                 }
+                if let credit = photo?.credit, !credit.isEmpty { Attribution(text: credit) }
                 HStack(spacing: 10) {
                     Button { skip(item) } label: {
-                        Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundStyle(CV.text)
-                            .frame(width: 52, height: 52).background(.black.opacity(0.5), in: Circle())
-                            .overlay(Circle().strokeBorder(CV.glassStroke, lineWidth: 1))
+                        Image(systemName: "xmark").font(.system(size: 16, weight: .bold)).foregroundStyle(CV.text)
+                            .frame(width: 52, height: 52).liquidGlass(Circle())
                     }
                     .buttonStyle(.plain).accessibilityLabel("Skip — show less like this")
-                    DiscoverButton(title: "Details", style: .secondary) {
+                    Button {
                         switch item { case .place(let p): app.push(.placeDetail(p.id)); case .route(let r): app.push(.routeDetail(r.id)) }
+                    } label: {
+                        Text("Details").cvText(15, .semibold, color: CV.text, inter: true)
+                            .frame(maxWidth: .infinity).frame(height: 52).liquidGlass(Capsule())
                     }
-                    PlanRideButton(compact: true) {
+                    .buttonStyle(.plain)
+                    Button {
                         switch item { case .place(let p): app.push(.planHandoff(.place(p.id))); case .route(let r): app.push(.planHandoff(.route(r.id))) }
+                    } label: {
+                        Label("Plan ride", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(CV.onAccent)
+                            .frame(maxWidth: .infinity).frame(height: 52)
+                            .background(Color.white, in: Capsule())
                     }
-                    .frame(width: 160)
+                    .buttonStyle(PressScale())
                 }
-                .padding(.top, 20)
-                Label("Swipe up for the next one", systemImage: "chevron.up").font(.system(size: 11)).foregroundStyle(CV.muted)
-                    .frame(maxWidth: .infinity).padding(.top, 12)
+                if item.id == items.first?.id {
+                    Label("Swipe up for the next one", systemImage: "chevron.up").font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CV.muted).frame(maxWidth: .infinity)
+                }
             }
-            .padding(.horizontal, 20).padding(.bottom, 24)
+            .padding(.horizontal, 20).padding(.bottom, 20)
             .safeAreaPadding(.bottom)
         }
     }
@@ -378,16 +360,13 @@ struct SurpriseFeedView: View {
         return " from \(o.name.components(separatedBy: ",")[0])"
     }
 
-    private func rail(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { railLabel(symbol, label) }.buttonStyle(.plain)
+    private func rail(_ symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) { railIcon(symbol, tint: tint) }.buttonStyle(.plain)
     }
 
-    private func railLabel(_ symbol: String, _ label: String) -> some View {
-        VStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundStyle(CV.text)
-                .frame(width: 48, height: 48).background(.black.opacity(0.5), in: Circle())
-            Text(label).cvText(11, .medium, inter: true)
-        }
+    private func railIcon(_ symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundStyle(tint)
+            .frame(width: 48, height: 48).liquidGlass(Circle())
     }
 
     private func save(_ item: DiscoverItem) {
@@ -402,7 +381,7 @@ struct SurpriseFeedView: View {
     }
 
     private func showToast(undo: @escaping () -> Void) {
-        toast = ("Saved · find it in Saved", undo)
+        toast = ("Saved", undo)
         Task { try? await Task.sleep(for: .seconds(3)); toast = nil }
     }
 

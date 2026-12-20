@@ -111,28 +111,45 @@ final class SocialStore {
 
     // MARK: Feed
 
+    /// An open ride whose departure time has passed (or that is finished) can't be joined any more,
+    /// so its post leaves the feed for everyone, the host included. Ride recaps always stay.
+    nonisolated static func isExpired(_ p: FeedPost, now: Date = .now) -> Bool {
+        guard let r = p.openRide else { return false }
+        if r.isCompleted { return true }
+        guard let d = r.departs else { return false }
+        return d < now
+    }
+
+    /// Server cursor: createdAt of the last post fetched, including posts hidden as expired.
+    private var feedCursor: Date?
+
     func loadFeed(force: Bool = false) async {
         if !force, let at = feedLoadedAt, Date().timeIntervalSince(at) < 60, !feed.isEmpty { return }
         if feed.isEmpty { feedState = .loading }
         do {
             var page = try await repo.feed(before: nil)
             await attachCards(&page)
-            feed = page
+            feedCursor = page.last?.createdAt
             feedHasMore = page.count == 20
+            feed = page.filter { !Self.isExpired($0) }
             feedState = .loaded
             feedLoadedAt = .now
+            // A page can be all expired rides: keep going so the feed isn't empty while older posts exist.
+            var tries = 0
+            while feed.count < 6, feedHasMore, tries < 4 { tries += 1; await loadMoreFeed() }
         } catch {
             feedState = .failed(SocialError.from(error).message)
         }
     }
 
     func loadMoreFeed() async {
-        guard feedHasMore, feedState != .loading, let last = feed.last else { return }
+        guard feedHasMore, feedState != .loading, let cursor = feedCursor ?? feed.last?.createdAt else { return }
         do {
-            var page = try await repo.feed(before: last.createdAt)
+            var page = try await repo.feed(before: cursor)
             await attachCards(&page)
+            feedCursor = page.last?.createdAt ?? cursor
             let known = Set(feed.map(\.id))
-            feed += page.filter { !known.contains($0.id) }
+            feed += page.filter { !known.contains($0.id) && !Self.isExpired($0) }
             feedHasMore = page.count == 20
         } catch {
             feedHasMore = false
@@ -262,7 +279,7 @@ final class SocialStore {
         if suggestions.isEmpty { suggestionsState = .loading }
         do {
             let fetched = try await repo.suggestions(limit: 30)
-            suggestions = fetched.shuffled()
+            suggestions = SocialRepository.excludingMe(fetched, me: userId).shuffled()
             suggestionsState = .loaded
         } catch {
             suggestionsState = .failed(SocialError.from(error).message)
@@ -270,7 +287,7 @@ final class SocialStore {
     }
 
     func allRiders(limit: Int = 100) async throws -> [SuggestedRider] {
-        return try await repo.allRiders(limit: limit)
+        return SocialRepository.excludingMe(try await repo.allRiders(limit: limit), me: userId)
     }
 
     func isFollowing(_ id: UUID) -> Bool { following.contains(id) }

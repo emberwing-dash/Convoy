@@ -39,6 +39,45 @@ import Testing
         #expect(t.movingS == 0)             // 12 m in 60 s is walking pace, not riding
     }
 
+    @Test func parkedPhoneWithDriftingGPSRecordsNothing() {
+        // Sitting indoors: fixes wander 10–25 m around one spot with ~30 m accuracy, phone speed ~1 m/s.
+        var t = RideMath.Totals()
+        let drift: [Double] = [0, 18, -12, 25, 4, -20, 14, 22, -8, 16]
+        for (i, m) in drift.enumerated() {
+            RideMath.add(fix(m, Double(i) * 3, accuracy: 30, speed: i == 0 ? nil : 1.4), to: &t)
+        }
+        #expect(t.distanceM == 0)
+        #expect(t.movingS == 0)
+        #expect(t.maxSpeed == 0)
+    }
+
+    @Test func driftWithoutDeviceSpeedMustBeatTwiceTheUncertainty() {
+        var t = RideMath.Totals()
+        RideMath.add(fix(0, 0, accuracy: 30), to: &t)
+        RideMath.add(fix(40, 5, accuracy: 30), to: &t)   // 40 m jump, poor fix, no speed: still drift
+        #expect(t.distanceM == 0)
+        RideMath.add(fix(70, 10, accuracy: 30), to: &t)  // 70 m from the anchor: real movement
+        #expect(abs(t.distanceM - 70) < 1)
+    }
+
+    @Test func stoppedDeviceSpeedOverridesPositionJumps() {
+        var t = RideMath.Totals()
+        RideMath.add(fix(0, 0), to: &t)
+        RideMath.add(fix(30, 5, speed: 0.2), to: &t)     // fix jumped but the phone says it's stopped
+        #expect(t.distanceM == 0 && t.movingS == 0)
+    }
+
+    @Test func oneNoisyReadingCannotSetTopSpeed() {
+        var t = RideMath.Totals()
+        RideMath.add(fix(0, 0), to: &t)
+        RideMath.add(fix(30, 2, speed: 60), to: &t)      // a single spike after standing still
+        #expect(t.maxSpeed == 0)
+        RideMath.add(fix(30, 30, speed: 0), to: &t)      // stopped again
+        RideMath.add(fix(60, 32, speed: 14), to: &t)
+        RideMath.add(fix(90, 34, speed: 15), to: &t)     // sustained riding sets it
+        #expect(abs(t.maxSpeed - 15) < 0.01)
+    }
+
     @Test func outOfOrderFixesAreRejected() {
         var t = RideMath.Totals()
         RideMath.add(fix(0, 10), to: &t)

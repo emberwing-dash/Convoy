@@ -29,6 +29,8 @@ final class DiscoverStore {
     private(set) var isOnline = true
     /// Set when the catalogue on screen came from the on-phone cache rather than a fresh load.
     private(set) var cachedAt: Date?
+    /// Set when places were loaded from the on-device catalogue while offline (no ride times yet).
+    private(set) var loadedOffline = false
     private let monitor = NWPathMonitor()
     private let cacheFile: URL
     /// Places collected with "Add to trip", in riding order.
@@ -88,8 +90,13 @@ final class DiscoverStore {
         guard online != isOnline || phase == .idle else { return }
         isOnline = online
         // Back online while showing cached or no data → refresh.
-        if online, cachedAt != nil || phase == .offline || phase == .failed { Task { await load() } }
+        if online, cachedAt != nil || loadedOffline || phase == .offline || phase == .failed { Task { await load() } }
     }
+
+    #if DEBUG
+    /// Tests only: pretend the network is (un)available without touching the path monitor.
+    func setOnlineForTesting(_ online: Bool) { isOnline = online }
+    #endif
 
     private enum Keys { static let origin = "discover.origin", recents = "discover.recentOrigins", trip = "discover.trip" }
 
@@ -105,13 +112,30 @@ final class DiscoverStore {
         if Debug.offline { isOnline = false }
         #endif
         phase = .loading
-        guard isOnline else { phase = restoreCache() ? .loaded : .offline; return }
+        guard isOnline else {
+            if restoreCache() { phase = .loaded; return }
+            // No cache yet (e.g. first launch offline): the catalogue ships inside the app, so show it without ride times.
+            if let p = try? await repo.places(PlaceQuery(limit: 200_000)), !p.items.isEmpty {
+                places = p.items
+                routes = (try? await repo.routes(RouteQuery(limit: 500)))?.items ?? []
+                collections = (try? await repo.collections()) ?? []
+                estimates = [:]
+                loadedOffline = true
+                phase = .loaded
+            } else {
+                phase = .offline
+            }
+            return
+        }
         do {
-            async let p = repo.places(PlaceQuery(limit: 500))
+            // The whole catalogue (embedded 490 + bundled nationwide places): ranking and radius
+            // filters below decide what each screen shows, so nothing is cut off here.
+            async let p = repo.places(PlaceQuery(limit: 200_000))
             async let r = repo.routes(RouteQuery(limit: 500))
             async let c = repo.collections()
             (places, routes, collections) = try await (p.items, r.items, c)
             cachedAt = nil
+            loadedOffline = false
             phase = .loaded
             await refreshEstimates()
             if origin == nil, LocationService.shared.isAuthorized, !locationDenied { await useCurrentLocation() }
@@ -129,7 +153,7 @@ final class DiscoverStore {
 
     // MARK: Offline cache (on this phone only)
 
-    private struct Cache: Codable {
+    nonisolated private struct Cache: Codable {
         var savedAt: Date
         var places: [DiscoverPlace], routes: [DiscoverRoute], collections: [ScenicCollection]
         var estimates: [String: RideEstimate]
@@ -137,9 +161,15 @@ final class DiscoverStore {
     }
 
     private func saveCache() {
-        guard cachedAt == nil, !places.isEmpty || !routes.isEmpty else { return }
+        guard cachedAt == nil, !loadedOffline, !places.isEmpty || !routes.isEmpty else { return }
         let c = Cache(savedAt: .now, places: places, routes: routes, collections: collections, estimates: estimates, originName: origin?.name)
-        try? JSONEncoder().encode(c).write(to: cacheFile, options: .atomic)
+        let file = cacheFile
+        // ~10 MB of JSON: encode and write off the main thread so the screen never stalls.
+        Task.detached(priority: .utility) { Self.write(c, to: file) }
+    }
+
+    nonisolated private static func write(_ c: Cache, to file: URL) {
+        try? JSONEncoder().encode(c).write(to: file, options: .atomic)
     }
 
     /// Loads the last good catalogue. Estimates are kept only if they were measured from the current origin.
@@ -153,7 +183,11 @@ final class DiscoverStore {
 
     /// "You're offline. Showing places saved 2 hours ago — ride times may be out of date."
     var offlineNote: String? {
-        guard let cachedAt else { return isOnline ? nil : "You're offline. Discover needs a connection to load places." }
+        guard let cachedAt else {
+            if isOnline { return nil }
+            return loadedOffline ? "You're offline. Ride times will appear when you're back online."
+                                 : "You're offline. Discover needs a connection to load places."
+        }
         let age = RelativeDateTimeFormatter().localizedString(for: cachedAt, relativeTo: .now)
         return (isOnline ? "Couldn't refresh. " : "You're offline. ") + "Showing places saved \(age) — ride times may be out of date."
     }
@@ -228,13 +262,43 @@ final class DiscoverStore {
         routes.compactMap { r in
             if let s = r.stops.first(where: { $0.coord.distanceKm(to: p.coord) < 1.5 }) { return (r, s.km) }
             if r.end.coord.distanceKm(to: p.coord) < 1.5 { return (r, r.estimate.map { $0.distanceM / 1000 }) }
-            return nil
+            // A route named after this place (e.g. "Leh – Pangong Tso") that ends at its edge.
+            if let key = p.name.split(separator: " ").first.map({ String($0).lowercased() }), key.count >= 5,
+               r.title.lowercased().contains(key), r.end.coord.distanceKm(to: p.coord) < 50 { return (r, r.estimate.map { $0.distanceM / 1000 }) }
+            // Road line passes within 1.5 km: report the road distance to that point, scaled from the line.
+            // Cheap planar distance to find the nearest vertex; skip lines that never come within ~0.2° (~20 km).
+            let k = cos(p.coord.lat * .pi / 180)
+            func d2(_ c: Coord) -> Double { let x = (c.lon - p.coord.lon) * k, y = c.lat - p.coord.lat; return x * x + y * y }
+            guard r.hasGeometry, let i = r.geometry.indices.min(by: { d2(r.geometry[$0]) < d2(r.geometry[$1]) }), d2(r.geometry[i]) < 0.04,
+                  r.geometry[i].distanceKm(to: p.coord) < ([.lake, .nationalPark, .valley].contains(p.category) ? 15 : 1.5) else { return nil }
+            let seg = zip(r.geometry, r.geometry.dropFirst()).map { $0.distanceKm(to: $1) }
+            let total = seg.reduce(0, +), upTo = seg.prefix(i).reduce(0, +)
+            return (r, r.estimate.map { total > 0 ? $0.distanceM / 1000 * upTo / total : 0 })
         }
     }
 
     /// Other places within a short walk/ride (straight line is fine here — it's labelled as nearby, not ride distance).
+    /// Catalogue places within `km` of a route's road line, in riding order (by nearest line point).
+    func placesAlong(_ r: DiscoverRoute, km: Double = 2) -> [DiscoverPlace] {
+        guard r.hasGeometry else { return [] }
+        let line = r.geometry
+        let lats = line.map(\.lat), lons = line.map(\.lon), pad = km / 100
+        let (minLat, maxLat, minLon, maxLon) = (lats.min()! - pad, lats.max()! + pad, lons.min()! - pad, lons.max()! + pad)
+        var hits: [(DiscoverPlace, Int)] = []
+        for p in places where !p.category.isService && (minLat...maxLat).contains(p.coord.lat) && (minLon...maxLon).contains(p.coord.lon) {
+            var best = Double.infinity, idx = 0
+            for (i, c) in line.enumerated() where abs(c.lat - p.coord.lat) < pad && abs(c.lon - p.coord.lon) < pad * 1.5 {
+                let d = c.distanceKm(to: p.coord); if d < best { best = d; idx = i }
+            }
+            if best <= km { hits.append((p, idx)) }
+        }
+        return hits.sorted { $0.1 < $1.1 }.map(\.0)
+    }
+
     func nearby(_ p: DiscoverPlace, withinKm: Double = 5) -> [(place: DiscoverPlace, km: Double)] {
-        places.filter { $0.id != p.id }
+        let dLat = withinKm / 110, dLon = withinKm / (110 * max(0.2, cos(p.coord.lat * .pi / 180)))
+        let name = p.name.lowercased()
+        return places.filter { abs($0.coord.lat - p.coord.lat) <= dLat && abs($0.coord.lon - p.coord.lon) <= dLon && $0.id != p.id && $0.name.lowercased() != name }
             .map { ($0, $0.coord.distanceKm(to: p.coord)) }
             .filter { $0.1 <= withinKm }
             .sorted { $0.1 < $1.1 }
@@ -284,18 +348,59 @@ final class DiscoverStore {
         }
     }
 
-    /// Surprise me feed: places and routes mixed by the ranker, then routes woven in.
+    /// Surprise me feed. The ranker scores places for the mode (distance, fame, scenery, history), then the feed is
+    /// re-woven so it never shows the same kind of place twice in a row, cycles through every kind the catalogue has
+    /// around the rider, favours real photos, and drops same-name duplicates. Curated routes are mixed in, filtered by
+    /// how far they start from the rider for the mode (never a far-away route under "near me").
     func surpriseFeed(_ mode: SurpriseMode, seed: UInt64) -> [DiscoverItem] {
         var rng = SeededRandom(seed: seed)
-        let ranked = DiscoveryRanker.rank(places.map(candidate), origin: mode == .anywhere ? nil : origin?.coord,
+        let pool = places.filter { !$0.category.isService && $0.hasRealName }
+        let ranked = DiscoveryRanker.rank(pool.map(candidate), origin: mode == .anywhere ? nil : origin?.coord,
                                           mode: mode, history: history.snapshot, rng: &rng)
-        var items = ranked.ids.compactMap(place).map(DiscoverItem.place)
-        guard mode != .anywhere || origin == nil else { return items }
+        // Somewhere you'd ride to, not the street you're on: skip places right next to the start.
+        let minKm: Double = mode == .nearMe ? 5 : 20
+        let ordered = Self.withoutNameDuplicates(ranked.ids.compactMap(place))
+            .filter { p in origin.map { p.coord.distanceKm(to: $0.coord) >= minKm } ?? true }
+        var items = Self.diversified(ordered).map(DiscoverItem.place)
+
         let skipped = history.snapshot.skipped
-        let rs = routes.filter { skipped[$0.id] == nil && (mode != .weekend || $0.estimate?.tripLength == .weekend) }
-            .shuffled(using: &rng)
-        for (i, r) in rs.enumerated() { items.insert(.route(r), at: min(items.count, 2 + i * 4)) }
+        let maxStartKm: Double? = switch mode {
+        case .nearMe: 200
+        case .weekend: 500
+        case .mixed, .scenic: origin == nil ? nil : 800
+        case .anywhere: nil
+        }
+        let rs = routes.filter { r in
+            guard r.hasGeometry, skipped[r.id] == nil else { return false }
+            if mode == .weekend, !(RouteShelf.weekend.matches(r) || RouteShelf.short.matches(r)) { return false }
+            if mode == .scenic, r.tags.isEmpty { return false }
+            if let maxStartKm, let o = origin?.coord, r.start.coord.distanceKm(to: o) > maxStartKm { return false }
+            return true
+        }.shuffled(using: &rng)
+        for (i, r) in rs.enumerated() { items.insert(.route(r), at: min(items.count, 2 + i * 5)) }
         return items
+    }
+
+    /// Round-robin over place kinds in rank order; within a kind, photos first. Keeps the ranker's order otherwise.
+    static func diversified(_ ps: [DiscoverPlace]) -> [DiscoverPlace] {
+        var buckets: [String: [DiscoverPlace]] = [:], order: [String] = []
+        for p in ps {
+            let k = ScenicKind.of(p.category)?.rawValue ?? p.category.rawValue
+            if buckets[k] == nil { order.append(k) }
+            buckets[k, default: []].append(p)
+        }
+        for k in order { buckets[k] = buckets[k]!.enumerated().sorted { a, b in
+            a.element.photos.isEmpty != b.element.photos.isEmpty ? !a.element.photos.isEmpty : a.offset < b.offset
+        }.map(\.element) }
+        var out: [DiscoverPlace] = [], idx = [String: Int]()
+        while out.count < ps.count {
+            var added = false
+            for k in order where idx[k, default: 0] < buckets[k]!.count {
+                out.append(buckets[k]![idx[k, default: 0]]); idx[k, default: 0] += 1; added = true
+            }
+            if !added { break }
+        }
+        return out
     }
 
     /// One factual line on why this showed up.

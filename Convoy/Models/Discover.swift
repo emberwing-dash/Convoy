@@ -6,6 +6,11 @@ import CoreLocation
 
 nonisolated enum PlaceCategory: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case lake, waterfall, viewpoint, beach, forest, cafe, historical, hillRoad, hillStation, waterfront
+    // Added 2026-12-14 (Discover upgrade): rider service & utility place types.
+    case mountainPass, attraction, restaurant, dhaba, fuel, service, motoShop, hospital, hotel
+    case charging, pharmacy, atm, police, parking, toilet
+    // Added 2026-12-15 (Geofabrik catalogue): destination types OSM/Wikidata can name precisely.
+    case peak, valley, fort, temple, nationalPark
     var id: String { rawValue }
 
     var label: String {
@@ -20,6 +25,26 @@ nonisolated enum PlaceCategory: String, Codable, CaseIterable, Identifiable, Has
         case .hillRoad: "Hill road"
         case .hillStation: "Hill station"
         case .waterfront: "Waterfront"
+        case .mountainPass: "Mountain pass"
+        case .attraction: "Attraction"
+        case .restaurant: "Restaurant"
+        case .dhaba: "Dhaba"
+        case .fuel: "Fuel"
+        case .service: "Service centre"
+        case .motoShop: "Moto shop"
+        case .hospital: "Hospital"
+        case .hotel: "Stay"
+        case .charging: "EV charging"
+        case .pharmacy: "Pharmacy"
+        case .atm: "ATM"
+        case .police: "Police"
+        case .parking: "Parking"
+        case .toilet: "Toilet"
+        case .peak: "Mountain"
+        case .valley: "Valley"
+        case .fort: "Fort"
+        case .temple: "Temple"
+        case .nationalPark: "National park"
         }
     }
     var plural: String {
@@ -28,6 +53,14 @@ nonisolated enum PlaceCategory: String, Codable, CaseIterable, Identifiable, Has
         case .historical: "Historical"
         case .hillRoad: "Hill roads"
         case .hillStation: "Hill stations"
+        case .mountainPass: "Mountain passes"
+        case .fuel: "Fuel"
+        case .charging: "EV charging"
+        case .pharmacy: "Pharmacies"
+        case .police: "Police"
+        case .parking: "Parking"
+        case .temple: "Temples & shrines"
+        case .nationalPark: "National parks"
         default: label.hasSuffix("ch") || label.hasSuffix("sh") ? label + "es" : label + "s"
         }
     }
@@ -43,6 +76,26 @@ nonisolated enum PlaceCategory: String, Codable, CaseIterable, Identifiable, Has
         case .hillRoad: "road.lanes"
         case .hillStation: "mountain.2.circle"
         case .waterfront: "sailboat"
+        case .mountainPass: "mountain.2"
+        case .attraction: "star"
+        case .restaurant: "fork.knife"
+        case .dhaba: "fork.knife.circle"
+        case .fuel: "fuelpump"
+        case .service: "wrench.and.screwdriver"
+        case .motoShop: "bag"
+        case .hospital: "cross.case"
+        case .hotel: "bed.double"
+        case .charging: "bolt"
+        case .pharmacy: "pills"
+        case .atm: "indianrupeesign.circle"
+        case .police: "shield"
+        case .parking: "parkingsign"
+        case .toilet: "toilet"
+        case .peak: "mountain.2"
+        case .valley: "mountain.2.circle"
+        case .fort: "building.columns"
+        case .temple: "building.2"
+        case .nationalPark: "leaf"
         }
     }
     /// How strongly the category alone signals "worth it for the view" (0…1). Used by the ranker.
@@ -53,10 +106,26 @@ nonisolated enum PlaceCategory: String, Codable, CaseIterable, Identifiable, Has
         case .beach, .hillStation, .waterfront: 0.8
         case .historical: 0.5
         case .cafe: 0.2
+        case .mountainPass: 1
+        case .attraction: 0.6
+        case .restaurant, .dhaba, .hotel: 0.2
+        case .fuel, .service, .motoShop, .hospital, .charging, .pharmacy, .atm, .police, .parking, .toilet: 0
+        case .peak, .valley, .nationalPark: 0.9
+        case .fort: 0.6
+        case .temple: 0.5
         }
     }
     /// Types shown in Places → Browse by type (D07).
     static let browseable: [PlaceCategory] = [.lake, .waterfall, .viewpoint, .beach, .forest, .cafe, .historical, .hillRoad]
+    /// Scenic / destination types for Discover browsing (added 2026-12-14).
+    static let scenicTypes: [PlaceCategory] = [.viewpoint, .waterfall, .mountainPass, .lake, .beach, .forest, .hillStation, .hillRoad, .waterfront, .historical, .attraction,
+                                               .peak, .valley, .fort, .temple, .nationalPark]
+    /// Rider service & utility types (added 2026-12-14).
+    static let serviceTypes: [PlaceCategory] = [.fuel, .charging, .cafe, .restaurant, .dhaba, .hotel, .service, .motoShop, .hospital, .pharmacy, .atm, .police, .parking, .toilet]
+    /// True for utility services (fuel/food/stay/repair/medical) vs scenic destinations.
+    var isService: Bool { PlaceCategory.serviceSet.contains(self) }
+    /// Set form of `serviceTypes`: `isService` runs for every catalogue place in hot loops.
+    static let serviceSet = Set(serviceTypes)
 }
 
 // MARK: - Shared value types
@@ -288,6 +357,10 @@ nonisolated struct DiscoverRoute: Codable, Identifiable, Hashable, Sendable {
     var verification: RouteVerification = .unverified
     var popularity: Double? = nil
     var source: String
+    /// Riding region the route belongs to ("Ladakh", "Spiti", …), for curated routes.
+    var region: String? = nil
+    /// Seasonal opening, only where it is widely documented (high passes). Riders still check road status.
+    var season: String? = nil
 
     var fromTo: String { "\(start.shortName) → \(end.shortName)" }
     var hasGeometry: Bool { geometry.count > 1 && geometry.allSatisfy(\.isValid) }

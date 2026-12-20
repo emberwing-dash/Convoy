@@ -13,6 +13,15 @@ struct DiscoverImage: View {
     var photo: PhotoRef?
     var coord: Coord?
     var path: [Coord] = []
+    /// Wikimedia thumbnail width to request (a standard bucket). Cards use 500 px; heroes 960 px.
+    var thumbWidth = 500
+
+    /// Same Commons file at a smaller standard thumbnail size, so lists load quickly.
+    private func sized(_ url: URL) -> URL {
+        let s = url.absoluteString
+        guard s.contains("wikimedia.org"), let r = s.range(of: #"/\d+px-"#, options: .regularExpression) else { return url }
+        return URL(string: s.replacingCharacters(in: r, with: "/\(thumbWidth)px-")) ?? url
+    }
 
     var body: some View {
         Color.clear.overlay {
@@ -21,14 +30,14 @@ struct DiscoverImage: View {
                 if let image = UIImage(named: name) { Image(uiImage: image).resizable().scaledToFill() }
                 else { MapThumb(center: coord, path: path) }   // asset not shipped in this build
             case .remote(let url)?:
-                AsyncImage(url: url) { phase in
+                AsyncImage(url: sized(url), transaction: Transaction(animation: .easeOut(duration: 0.25))) { phase in
                     switch phase {
                     case .success(let image):
                         image.resizable().scaledToFill()
                     case .failure:
                         MapThumb(center: coord, path: path)
                     case .empty:
-                        CV.surface
+                        LoadingArt(route: path.count > 1)
                     @unknown default:
                         MapThumb(center: coord, path: path)
                     }
@@ -37,6 +46,23 @@ struct DiscoverImage: View {
             }
         }
         .clipped()
+    }
+}
+
+/// Shown while a card's real photo or map preview is still loading: one fixed bundled scenery photo
+/// (a road for routes), dimmed and softened so it reads as a placeholder. Replaced as soon as the real image arrives.
+struct LoadingArt: View {
+    var route = false
+    var body: some View {
+        Color.clear.overlay {
+            if let img = LandingArtCache.image(named: route ? "dm_ecr" : "dm_munnar") {
+                Image(uiImage: img).resizable().scaledToFill().blur(radius: 6).overlay(Color.black.opacity(0.35))
+            } else {
+                CV.surface
+            }
+        }
+        .clipped()
+        .accessibilityHidden(true)
     }
 }
 
@@ -93,7 +119,8 @@ struct LandingArt: View {
 /// off the main thread, at launch.
 nonisolated enum LandingArtCache {
     static let names = ["dm_kolli", "discover_routes", "dm_munnar", "discover_scenic",
-                        "discover_places", "dm_shore", "discover_surprise", "dm_sonamarg"]
+                        "discover_places", "dm_shore", "discover_surprise", "dm_sonamarg",
+                        "dm_forest", "dm_key", "dm_kolli", "dm_pangong", "dm_ecr"]
     nonisolated(unsafe) private static var store: [String: UIImage] = [:]
     private static let lock = NSLock()
 
@@ -107,7 +134,7 @@ nonisolated enum LandingArtCache {
         Task.detached(priority: .utility) {
             for name in names {
                 guard let full = UIImage(named: name) else { continue }
-                let scale = min(1, 640 / max(full.size.width, full.size.height))
+                let scale = min(1, 1000 / max(full.size.width, full.size.height))
                 let target = CGSize(width: full.size.width * scale, height: full.size.height * scale)
                 guard let small = await full.byPreparingThumbnail(ofSize: target) else { continue }
                 lock.lock(); store[name] = small; lock.unlock()
@@ -121,21 +148,24 @@ struct MapThumb: View {
     var center: Coord?
     var path: [Coord] = []
     var pin = true
+    /// Satellite imagery with labels — used wherever a place has no photo, and for route previews.
+    var satellite = true
     @State private var image: UIImage?
     private static let cache = NSCache<NSString, UIImage>()
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                CV.surface
-                if let image { Image(uiImage: image).resizable().scaledToFill() }
+                LoadingArt(route: path.count > 1)
+                if let image { Image(uiImage: image).resizable().scaledToFill().transition(.opacity) }
             }
+            .animation(.easeOut(duration: 0.25), value: image != nil)
             .task(id: key(geo.size)) { await render(geo.size) }
         }
     }
 
     private func key(_ s: CGSize) -> String {
-        "\(center?.lat ?? 0),\(center?.lon ?? 0)|\(path.count)|\(path.first?.lat ?? 0)|\(Int(s.width))x\(Int(s.height))|\(pin)"
+        "\(center?.lat ?? 0),\(center?.lon ?? 0)|\(path.count)|\(path.first?.lat ?? 0)|\(Int(s.width))x\(Int(s.height))|\(pin)|\(satellite)"
     }
 
     private func render(_ size: CGSize) async {
@@ -149,11 +179,16 @@ struct MapThumb: View {
             region.span.longitudeDelta = max(region.span.longitudeDelta, 0.05)
             opts.region = region
         } else {
-            opts.region = MKCoordinateRegion(center: first, span: MKCoordinateSpan(latitudeDelta: 0.12, longitudeDelta: 0.12))
+            let span = satellite ? 0.025 : 0.12   // satellite: close enough to see the place itself
+            opts.region = MKCoordinateRegion(center: first, span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span))
         }
         opts.size = size; opts.scale = 2
         opts.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
-        opts.preferredConfiguration = {
+        opts.preferredConfiguration = satellite ? {
+            let c = MKHybridMapConfiguration(elevationStyle: .flat)
+            c.pointOfInterestFilter = .excludingAll
+            return c
+        }() : {
             let c = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
             c.pointOfInterestFilter = .excludingAll
             return c
@@ -161,11 +196,16 @@ struct MapThumb: View {
         guard let snap = try? await MKMapSnapshotter(options: opts).start() else { return }
         let out = UIGraphicsImageRenderer(size: size).image { ctx in
             snap.image.draw(at: .zero)
-            let red = CV.routeUI
+            let red = satellite ? UIColor(Hue.ember) : CV.routeUI
             if pts.count > 1 {
                 let line = UIBezierPath()
                 for (i, c) in pts.enumerated() { i == 0 ? line.move(to: snap.point(for: c)) : line.addLine(to: snap.point(for: c)) }
-                red.setStroke(); line.lineWidth = 3; line.lineJoinStyle = .round; line.stroke()
+                line.lineJoinStyle = .round; line.lineCapStyle = .round
+                UIColor.black.withAlphaComponent(0.45).setStroke(); line.lineWidth = 6; line.stroke()
+                red.setStroke(); line.lineWidth = 3.5; line.stroke()
+                let s = snap.point(for: pts[0])   // start marker
+                UIColor.white.setFill(); ctx.cgContext.fillEllipse(in: CGRect(x: s.x - 5, y: s.y - 5, width: 10, height: 10))
+                red.setFill(); ctx.cgContext.fillEllipse(in: CGRect(x: s.x - 3, y: s.y - 3, width: 6, height: 6))
             }
             if pin {
                 let p = snap.point(for: pts.count > 1 ? pts[pts.count - 1] : first)
@@ -811,6 +851,26 @@ extension PlaceCategory {
         case .hillRoad: "road.lanes"
         case .hillStation: "mountain.2.circle.fill"
         case .waterfront: "sailboat.fill"
+        case .mountainPass: "mountain.2.fill"
+        case .attraction: "star.fill"
+        case .restaurant: "fork.knife"
+        case .dhaba: "fork.knife.circle.fill"
+        case .fuel: "fuelpump.fill"
+        case .service: "wrench.and.screwdriver.fill"
+        case .motoShop: "bag.fill"
+        case .hospital: "cross.case.fill"
+        case .hotel: "bed.double.fill"
+        case .charging: "bolt.fill"
+        case .pharmacy: "pills.fill"
+        case .atm: "indianrupeesign.circle.fill"
+        case .police: "shield.fill"
+        case .parking: "parkingsign.circle.fill"
+        case .toilet: "toilet.fill"
+        case .peak: "mountain.2.fill"
+        case .valley: "mountain.2.circle.fill"
+        case .fort: "building.columns.fill"
+        case .temple: "building.2.fill"
+        case .nationalPark: "leaf.fill"
         }
     }
     var hue: Color {
@@ -823,6 +883,20 @@ extension PlaceCategory {
         case .cafe: Hue.ember
         case .historical: Hue.lavender
         case .hillRoad: Hue.periwinkle
+        case .mountainPass: Hue.sage
+        case .attraction: Hue.honey
+        case .restaurant, .dhaba: Hue.ember
+        case .fuel, .service: Hue.periwinkle
+        case .motoShop, .hotel: Hue.lavender
+        case .hospital: Hue.teal
+        case .charging, .parking: Hue.periwinkle
+        case .pharmacy: Hue.teal
+        case .atm: Hue.honey
+        case .police: Hue.sky
+        case .toilet: Hue.lavender
+        case .peak, .valley, .nationalPark: Hue.sage
+        case .fort: Hue.lavender
+        case .temple: Hue.honey
         }
     }
 }

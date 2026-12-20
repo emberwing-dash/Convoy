@@ -348,7 +348,7 @@ struct CrewInviteView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(CV.muted)
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                        .liquidGlass(Circle())
                 }
                 .buttonStyle(.plain)
 

@@ -126,7 +126,6 @@ struct PastRideView: View {
     private func header(_ r: PersistedRideEntity) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Circle().fill(CV.green).frame(width: 7, height: 7)
                 Text(statusLine).cvText(11, .semibold, color: CV.text.opacity(0.6), tracking: 1.1, inter: true)
             }
             Text(r.title).cvText(28, .bold, tracking: -0.6, inter: true).lineLimit(2)

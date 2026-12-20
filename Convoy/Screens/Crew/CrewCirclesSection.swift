@@ -56,7 +56,7 @@ struct CrewCirclesSection: View {
 
     private var segmented: some View {
         HStack(spacing: 4) {
-            seg("Ride Crews", .crews, count: app.crews.count, alert: !app.incomingCrewInvites.isEmpty)
+            seg("Crews", .crews, count: app.crews.count, alert: !app.incomingCrewInvites.isEmpty)
             seg("Friends", .friends, count: app.friends.count, alert: !app.pendingFriendRequests.isEmpty)
         }
         .padding(4)
@@ -77,7 +77,7 @@ struct CrewCirclesSection: View {
                 }
                 if alert { Circle().fill(CV.warning).frame(width: 6, height: 6) }
             }
-            .frame(maxWidth: .infinity).frame(height: 38)
+            .frame(maxWidth: .infinity).frame(height: 34)
             .background {
                 if on { Capsule().fill(Color.white).matchedGeometryEffect(id: "seg", in: segNS) }
             }
@@ -91,6 +91,13 @@ struct CrewCirclesSection: View {
 private struct CrewsList: View {
     @Environment(AppState.self) private var app
     var onJoin: () -> Void
+    @State private var query = ""
+
+    private var filtered: [CrewGroup] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return app.crews }
+        return app.crews.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.code.localizedCaseInsensitiveContains(q) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -102,16 +109,66 @@ private struct CrewsList: View {
             if app.crews.isEmpty {
                 EmptyCrewsCard(onCreate: { app.push(.newCrew) }, onJoin: onJoin)
             } else {
-                HStack(spacing: 10) {
-                    QuickAction(icon: "plus", title: "New crew", primary: true) { app.push(.newCrew) }
-                    QuickAction(icon: "number", title: "Join with code", primary: false, action: onJoin)
+                HStack(spacing: 8) {
+                    Text("YOUR CREWS").cvText(12, .semibold, color: CV.muted, tracking: 1.1, inter: true)
+                    Text("\(app.crews.count)").cvText(12, .semibold, color: CV.dim, inter: true)
+                    Spacer()
+                    TintChip(icon: "number", title: "Join", tint: Hue.sky, action: onJoin)
+                    TintChip(icon: "plus", title: "New", tint: Hue.ember) { app.push(.newCrew) }
                 }
-                sectionLabel("YOUR CREWS", count: app.crews.count)
-                VStack(spacing: 10) {
-                    ForEach(app.crews) { CrewCard(crew: $0) }
+                .padding(.horizontal, 4).padding(.top, 4)
+
+                if app.crews.count > 5 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .semibold)).foregroundStyle(CV.dim)
+                        TextField("", text: $query, prompt: Text("Search your crews").foregroundStyle(CV.dim))
+                            .font(.system(size: 15)).foregroundStyle(CV.text).autocorrectionDisabled()
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(CV.dim) }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(height: 40)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                let list = filtered
+                if list.isEmpty {
+                    Text("No crew matches \"\(query)\"").cvText(14, color: CV.muted, inter: true)
+                        .frame(maxWidth: .infinity).padding(.vertical, 24)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, c in
+                            if i > 0 { Rectangle().fill(Style.hairline).frame(height: 1).padding(.leading, 74) }
+                            CrewListRow(crew: c)
+                        }
+                    }
+                    .minimalCard(radius: 20)
+                    Text("Press and hold a crew to copy its join code.").cvText(11, color: CV.dim, inter: true)
+                        .frame(maxWidth: .infinity)
                 }
             }
         }
+    }
+}
+
+/// Small tinted action pill ("+ New", "# Join").
+private struct TintChip: View {
+    let icon: String
+    let title: String
+    let tint: Color
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 11, weight: .bold))
+                Text(title).cvText(13, .semibold, color: tint, inter: true)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 12).frame(height: 30)
+            .background(tint.opacity(0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(tint.opacity(0.3), lineWidth: 1))
+        }
+        .buttonStyle(PressScale())
     }
 }
 
@@ -128,7 +185,7 @@ private struct QuickAction: View {
                 Text(title).cvText(15, .semibold, color: primary ? CV.onAccent : CV.text, inter: true)
             }
             .foregroundStyle(primary ? CV.onAccent : CV.text)
-            .frame(maxWidth: .infinity).frame(height: 50)
+            .frame(maxWidth: .infinity).frame(height: 46)
             .background(primary ? Color.white : Color.white.opacity(0.05), in: Capsule())
             .overlay(Capsule().strokeBorder(primary ? .clear : Style.stroke, lineWidth: 1))
         }
@@ -136,87 +193,78 @@ private struct QuickAction: View {
     }
 }
 
-/// One crew: badge, name, the riders' faces and the join code — quiet, with faint contour
-/// lines in the corner (like the app's map background) as the only decoration.
-private struct CrewCard: View {
+/// One crew as a list row: coloured badge, name, who's in it and its code, and the members' faces.
+private struct CrewListRow: View {
     @Environment(AppState.self) private var app
     let crew: CrewGroup
     @State private var copied = false
 
+    private var tint: Color { crew.badgeTint }
+
     var body: some View {
         Button { app.push(.crewDetail(crew.id)) } label: {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 14) {
-                    CrewAvatar(data: crew.avatarData, name: crew.name, size: 50)
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(crew.name).cvText(17, .semibold, color: CV.text, inter: true).lineLimit(1)
-                        Text("Since \(crew.since.formatted(.dateTime.month(.abbreviated).year()))")
-                            .cvText(13, color: CV.dim, inter: true)
+            HStack(spacing: 12) {
+                badge
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(crew.name).cvText(16, .semibold, color: CV.text, inter: true).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.2.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(tint)
+                        Text(crew.memberCount == 1 ? "Just you" : "\(crew.memberCount) riders").cvText(12, color: CV.muted, inter: true)
+                        Text("·").cvText(12, color: CV.dim, inter: true)
+                        Text(copied ? "Code copied" : crew.code.uppercased())
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(copied ? CV.success : CV.dim)
                     }
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(CV.dim)
+                    .lineLimit(1)
                 }
-
-                Rectangle().fill(Style.hairline).frame(height: 1)
-
-                HStack(spacing: 10) {
-                    facePile
-                    Text(crew.memberCount == 1 ? "Just you" : "\(crew.memberCount) riders")
-                        .cvText(13, .medium, color: CV.muted, inter: true)
-                    Spacer()
-                    Color.clear.frame(width: 96, height: 1)   // room for the code chip overlay
-                }
+                Spacer(minLength: 6)
+                if crew.memberCount > 1 { facePile }
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(CV.dim)
             }
-            .padding(16)
-            .background(alignment: .topTrailing) {
-                ContourMark().stroke(Color.white.opacity(0.05), lineWidth: 1)
-                    .frame(width: 150, height: 110).offset(x: 30, y: -20)
-                    .allowsHitTesting(false)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Style.radius, style: .continuous))
-            .minimalCard()
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale())
-        .overlay(alignment: .bottomTrailing) { codeChip.padding(.trailing, 16).padding(.bottom, 14) }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Copy join code", systemImage: "doc.on.doc") { copy() }
+            Button("Open crew", systemImage: "arrow.up.right") { app.push(.crewDetail(crew.id)) }
+        }
     }
+
+    @ViewBuilder private var badge: some View {
+        if let data = crew.avatarData, let img = UIImage(data: data) {
+            Image(uiImage: img).resizable().scaledToFill()
+                .frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        } else {
+            Text(initials).font(.system(size: 17, weight: .bold, design: .rounded)).foregroundStyle(tint)
+                .frame(width: 46, height: 46)
+                .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(tint.opacity(0.3), lineWidth: 1))
+        }
+    }
+
+    private var initials: String { crew.initials }
 
     private var facePile: some View {
         HStack(spacing: -8) {
-            ForEach(Array(crew.members.prefix(4).enumerated()), id: \.element.id) { i, m in
-                CrewAvatar(data: m.avatarData, name: m.name, size: 26)
+            ForEach(Array(crew.members.prefix(3).enumerated()), id: \.element.id) { i, m in
+                CrewAvatar(data: m.avatarData, name: m.name, size: 24)
                     .overlay(Circle().strokeBorder(Style.card, lineWidth: 2))
-                    .zIndex(Double(4 - i))
+                    .zIndex(Double(3 - i))
             }
-            if crew.members.count > 4 {
-                Text("+\(crew.members.count - 4)").cvText(10, .semibold, color: CV.text, inter: true)
-                    .frame(width: 26, height: 26).background(CV.elevated, in: Circle())
+            if crew.members.count > 3 {
+                Text("+\(crew.members.count - 3)").cvText(9, .bold, color: CV.text, inter: true)
+                    .frame(width: 24, height: 24).background(CV.elevated, in: Circle())
                     .overlay(Circle().strokeBorder(Style.card, lineWidth: 2))
             }
         }
     }
 
-    private var codeChip: some View {
-        Button {
-            UIPasteboard.general.string = crew.code
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            withAnimation(.snappy) { copied = true }
-            Task { try? await Task.sleep(for: .seconds(1.4)); withAnimation(.snappy) { copied = false } }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(copied ? CV.success : CV.dim)
-                Text(copied ? "Copied" : crew.code.uppercased())
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced)).tracking(0.8)
-                    .foregroundStyle(CV.muted)
-            }
-            .padding(.horizontal, 10).frame(height: 26)
-            .background(Color.white.opacity(0.05), in: Capsule())
-            .overlay(Capsule().strokeBorder(Style.stroke, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Copy crew code \(crew.code)")
+    private func copy() {
+        UIPasteboard.general.string = crew.code
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        withAnimation(.snappy) { copied = true }
+        Task { try? await Task.sleep(for: .seconds(1.6)); withAnimation(.snappy) { copied = false } }
     }
 }
 
@@ -273,12 +321,14 @@ private struct RowActions: View {
         HStack(spacing: 8) {
             Button(action: onDecline) {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(CV.muted)
-                    .frame(width: 34, height: 34).background(Color.white.opacity(0.06), in: Circle())
+                    .frame(width: 34, height: 34).liquidGlass(Circle())
             }
             .buttonStyle(.plain).accessibilityLabel("Decline")
             Button(action: onAccept) {
-                Text(accept).cvText(13, .semibold, color: CV.onAccent, inter: true)
-                    .padding(.horizontal, 14).frame(height: 34).background(Color.white, in: Capsule())
+                Text(accept).cvText(13, .semibold, color: Color(hex: 0x7EE29A), inter: true)
+                    .padding(.horizontal, 14).frame(height: 34)
+                    .background(Color(hex: 0x30D158).opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(hex: 0x30D158).opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
         }

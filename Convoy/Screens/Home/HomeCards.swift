@@ -107,8 +107,7 @@ struct WeatherCard: View {
             }
         }()
         return HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).font(.system(size: 12, weight: .semibold)).foregroundStyle(CV.text)
+            Text(text).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
         }
         .padding(.horizontal, 10).frame(height: 26)
         .background(Color.white.opacity(0.08), in: Capsule())

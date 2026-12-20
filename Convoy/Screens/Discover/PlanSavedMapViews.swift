@@ -287,94 +287,432 @@ struct SavedView: View {
 
 // MARK: - D18 · Explore on map
 
+/// Explore on map: a calm map that shows only the best few places (or routes) in view, spaced so pins
+/// never pile up. Moving the map refreshes the picks; a strip at the bottom lists them.
 struct ExploreMapView: View {
     @Environment(AppState.self) private var app
     private var store: DiscoverStore { .shared }
-    @State private var layer = "All"
+
+    enum Mode: String, CaseIterable { case places = "Places", routes = "Routes" }
+    @State private var mode: Mode = .places
     @State private var text = ""
     @State private var position: MapCameraPosition = .automatic
-    @State private var visible: MKCoordinateRegion?
-    @State private var searchedRegion: MKCoordinateRegion?
-    @State private var selection: String?
-
-    private var shownPlaces: [DiscoverPlace] {
-        var ps = layer == "Routes" ? [] : store.places
-        if layer == "Scenic" { ps = ps.filter { $0.category.scenicWeight >= 0.8 } }
-        if !text.isEmpty { ps = store.search(text).places }
-        if let r = searchedRegion { ps = ps.filter { r.contains($0.coord) } }
-        return ps
-    }
-    private var shownRoutes: [DiscoverRoute] {
-        guard layer == "All" || layer == "Routes" else { return [] }
-        return text.isEmpty ? store.routes.filter(\.hasGeometry) : store.search(text).routes.filter(\.hasGeometry)
-    }
+    @State private var region: MKCoordinateRegion?
+    @State private var picks: [DiscoverPlace] = []
+    @State private var routePicks: [DiscoverRoute] = []
+    @State private var selected: String?
+    @FocusState private var searching: Bool
+    @State private var searchOpen = false
+    @State private var barWidth: CGFloat = 360
+    @Namespace private var modeNS
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Map(position: $position, selection: $selection) {
-                ForEach(shownRoutes) { r in
-                    MapPolyline(coordinates: r.geometry.map(\.cl)).stroke(CV.route, lineWidth: 3)
-                }
-                ForEach(shownPlaces) { p in
-                    Annotation(p.name, coordinate: p.coord.cl) {
-                        DiscoverImage(photo: p.photos.first, coord: p.coord)
-                            .frame(width: selection == p.id ? 52 : 40, height: selection == p.id ? 52 : 40)
-                            .clipShape(Circle())
-                            .overlay(Circle().strokeBorder(selection == p.id ? CV.accent : .white, lineWidth: 2))
-                            .shadow(radius: 4)
+        Map(position: $position) {
+            if mode == .routes {
+                ForEach(routePicks) { r in
+                    let on = selected == r.id
+                    MapPolyline(coordinates: r.geometry.map(\.cl))
+                        .stroke(on ? CV.route : CV.route.opacity(selected == nil ? 0.75 : 0.3), lineWidth: on ? 5 : 3)
+                    Annotation("", coordinate: r.start.coord.cl) {
+                        RouteStartPin(on: on).onTapGesture { select(r.id) }
                     }
-                    .tag(p.id)
                 }
-                if let o = store.origin {
-                    Annotation("Start", coordinate: o.coord.cl) {
-                        Circle().fill(CV.accent).frame(width: 14, height: 14).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+            } else {
+                ForEach(picks) { p in
+                    Annotation("", coordinate: p.coord.cl, anchor: .center) {
+                        PlacePin(place: p, on: selected == p.id).onTapGesture { select(p.id) }
                     }
                 }
             }
-            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
-            .preferredColorScheme(.dark)
-            .onMapCameraChange(frequency: .onEnd) { visible = $0.region }
-            .ignoresSafeArea()
+            if let o = store.origin {
+                Annotation("", coordinate: o.coord.cl) {
+                    Circle().fill(Hue.sky).frame(width: 14, height: 14)
+                        .overlay(Circle().strokeBorder(.white, lineWidth: 3)).shadow(color: .black.opacity(0.4), radius: 3)
+                }
+            }
+        }
+        .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+        .mapControlVisibility(.hidden)
+        .preferredColorScheme(.dark)
+        .onMapCameraChange(frequency: .onEnd) { ctx in region = ctx.region; refresh() }
+        .ignoresSafeArea()
+        .safeAreaInset(edge: .top) { topBar }
+        .safeAreaInset(edge: .bottom) { bottom }
+        .toolbar(.hidden, for: .navigationBar)
+        .ignoresSafeArea(.keyboard)
+        .onAppear(perform: start)
+        .task { await store.loadIfNeeded(); refresh() }
+        .onChange(of: store.places.count) { refresh() }
+        .onChange(of: mode) { selected = nil; refresh() }
+        .onChange(of: text) { refresh() }
+    }
 
-            VStack(spacing: 12) {
+    // MARK: Top
+
+    /// Back · Places/Routes, with a round glass search bubble on the right. Tapping the bubble stretches it
+    /// leftwards into a full search bar with a springy overshoot; the mode switch slips underneath.
+    private var topBar: some View {
+        VStack(spacing: 10) {
+            ZStack(alignment: .trailing) {
                 HStack(spacing: 10) {
                     CircleBackButton { app.pop() }
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(CV.muted)
-                        TextField("", text: $text, prompt: Text("Search places and routes").foregroundStyle(CV.dim))
-                            .foregroundStyle(CV.text).autocorrectionDisabled()
-                        if !text.isEmpty { Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(CV.dim) } }
+                    Spacer(minLength: 0)
+                    if !searchOpen {
+                        modeSwitch
+                            .transition(.opacity)
+                        Spacer(minLength: 0)
                     }
-                    .font(.system(size: 15)).padding(.horizontal, 14).frame(height: 44)
-                    .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Color.clear.frame(width: 44, height: 44)
                 }
-                ChipBar(items: ["All", "Places", "Routes", "Scenic"], selection: $layer) { $0 }
+                searchBubble(fullWidth: barWidth - 54)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .padding(.horizontal, 20).padding(.top, 8)
+            if searchOpen {
+                modeSwitch
+                    .transition(.opacity.combined(with: .offset(y: -8)))
+            }
         }
-        .overlay(alignment: .bottom) {
-            VStack(spacing: 12) {
-                if let v = visible, searchedRegion.map({ !$0.approximatelyEquals(v) }) ?? true {
-                    Button { withAnimation { searchedRegion = v } } label: {
-                        Text(searchedRegion == nil ? "Search this area" : "Search this area again").cvText(15, .semibold, inter: true)
-                            .padding(.horizontal, 22).frame(height: 44).background(.black.opacity(0.75), in: Capsule())
-                            .overlay(Capsule().strokeBorder(CV.glassStroke, lineWidth: 1))
+        .padding(.horizontal, 16).padding(.top, 4)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width - 32 }) { barWidth = $0 }
+    }
+
+    private func searchBubble(fullWidth: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Button(action: { if !searchOpen { openSearch() } }) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(searchOpen ? CV.muted : CV.text)
+                    .frame(width: searchOpen ? 22 : 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if !searchOpen && !text.isEmpty { Circle().fill(Hue.sky).frame(width: 9, height: 9).offset(x: -9, y: 9) }
                     }
-                    .buttonStyle(.plain)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search places and routes")
+
+            if searchOpen {
+                TextField("", text: $text, prompt: Text("Search places and routes").foregroundStyle(CV.dim))
+                    .font(.system(size: 16)).foregroundStyle(CV.text).autocorrectionDisabled()
+                    .focused($searching).submitLabel(.search)
+                    .onSubmit { searching = false }
+                    .transition(.opacity)
+                Button(action: closeSearch) {
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(CV.text)
+                        .frame(width: 30, height: 30)
+                        .background(Color.white.opacity(0.12), in: Circle())
                 }
-                if let id = selection, let p = store.place(id) {
-                    RouteRow(title: p.name, subtitle: "\(p.region.components(separatedBy: ",")[0]) · \(p.category.label)",
-                             detail: store.rideLine(p) + (store.estimates[p.id] != nil ? " from \(store.originName)" : ""),
-                             photo: p.photos.first, coord: p.coord) { app.push(.placeDetail(p.id)) }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if searchedRegion != nil && shownPlaces.isEmpty {
-                    InfoNote(text: "Nothing here yet. Try zooming out.", boxed: true)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close search")
+                .transition(.scale(scale: 0.3).combined(with: .opacity))
+            }
+        }
+        .padding(.leading, searchOpen ? 14 : 0).padding(.trailing, searchOpen ? 7 : 0)
+        .frame(width: searchOpen ? max(fullWidth, 44) : 44, height: 44, alignment: .leading)
+        .liquidGlass(Capsule())
+    }
+
+    private var modeSwitch: some View {
+        HStack(spacing: 4) {
+            ForEach(Mode.allCases, id: \.self) { m in
+                let on = mode == m
+                Button { withAnimation(.snappy(duration: 0.25)) { mode = m } } label: {
+                    Text(m.rawValue).cvText(13, .semibold, color: on ? CV.onAccent : CV.text, inter: true)
+                        .frame(width: 80, height: 32)
+                        .background { if on { Capsule().fill(Color.white).matchedGeometryEffect(id: "mode", in: modeNS) } }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3).liquidGlass(Capsule())
+    }
+
+    private func openSearch() {
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        // One spring with a little overshoot reads as a bubble; the keyboard waits until it has settled,
+        // so the two animations never fight for the same frames.
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) { searchOpen = true }
+        Task { try? await Task.sleep(for: .milliseconds(450)); searching = true }
+    }
+
+    private func closeSearch() {
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        searching = false
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.74)) { searchOpen = false; text = "" }
+    }
+
+    // MARK: Bottom
+
+    @ViewBuilder private var bottom: some View {
+        VStack(spacing: 10) {
+            if let id = selected, let p = picks.first(where: { $0.id == id }), mode == .places {
+                PlaceMapCard(place: p, ride: rideText(p), onClose: { withAnimation(.snappy) { selected = nil } }) { app.push(.placeDetail(p.id)) }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let id = selected, let r = routePicks.first(where: { $0.id == id }), mode == .routes {
+                RouteMapCard2(route: r, onClose: { withAnimation(.snappy) { selected = nil } }) { app.push(.routeDetail(r.id)) }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                strip
+            }
+        }
+        .padding(.bottom, 8)
+        .animation(.snappy(duration: 0.3), value: selected)
+    }
+
+    @ViewBuilder private var strip: some View {
+        let count = mode == .places ? picks.count : routePicks.count
+        if count == 0 {
+            Text(text.isEmpty ? "Nothing to show here. Zoom out or move the map." : "No \(mode.rawValue.lowercased()) match \"\(text)\" in this area.")
+                .cvText(13, color: CV.muted, inter: true)
+                .padding(.horizontal, 16).frame(height: 40).liquidGlass(Capsule())
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if mode == .places {
+                        ForEach(picks.prefix(12)) { p in
+                            MiniPlaceCard(place: p, ride: rideText(p)).onTapGesture { focus(p.coord, id: p.id) }
+                        }
+                    } else {
+                        ForEach(routePicks.prefix(12)) { r in
+                            MiniRouteCard(route: r).onTapGesture { focus(r.start.coord, id: r.id) }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .scrollClipDisabled()
+        }
+    }
+
+    // MARK: Logic
+
+    private func rideText(_ p: DiscoverPlace) -> String? {
+        store.estimates[p.id] != nil ? store.rideLine(p) : nil
+    }
+
+    private func start() {
+        let r: MKCoordinateRegion = store.origin.map {
+            MKCoordinateRegion(center: $0.coord.cl, span: .init(latitudeDelta: 3, longitudeDelta: 3))
+        } ?? MKCoordinateRegion(center: .init(latitude: 22.5, longitude: 79), span: .init(latitudeDelta: 26, longitudeDelta: 26))
+        position = .region(r)
+        region = r
+        refresh()
+    }
+
+    private func select(_ id: String) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        withAnimation(.snappy) { selected = selected == id ? nil : id }
+    }
+
+    private func focus(_ c: Coord, id: String) {
+        select(id)
+        if let r = region {
+            withAnimation(.easeInOut(duration: 0.4)) { position = .region(MKCoordinateRegion(center: c.cl, span: r.span)) }
+        }
+    }
+
+    /// The best places in view (at most 18), spaced apart so pins never overlap.
+    private func refresh() {
+        guard let r = region else { return }
+        let q = text.trimmingCharacters(in: .whitespaces)
+        if mode == .places {
+            let pool = q.isEmpty ? store.places : store.search(q).places
+            let lon0 = r.center.longitude - r.span.longitudeDelta / 2
+            // Leave the strips under the search bar (top) and the cards (bottom) empty.
+            let top = r.center.latitude + r.span.latitudeDelta * 0.33, bottom = r.center.latitude - r.span.latitudeDelta * 0.36
+            let left = lon0 + r.span.longitudeDelta * 0.05, right = lon0 + r.span.longitudeDelta * 0.95
+            let inView = pool.filter { p in !p.isClosed && !p.category.isService
+                && p.coord.lat < top && p.coord.lat > bottom && p.coord.lon > left && p.coord.lon < right }
+                .sorted { score($0) > score($1) }
+            // Best first; skip any place too close to one already shown, so pins never touch.
+            let gapLat = r.span.latitudeDelta * 0.07, gapLon = r.span.longitudeDelta * 0.16
+            var chosen: [DiscoverPlace] = []
+            for p in inView {
+                if chosen.count == 18 { break }
+                if chosen.contains(where: { abs($0.coord.lat - p.coord.lat) < gapLat && abs($0.coord.lon - p.coord.lon) < gapLon }) { continue }
+                chosen.append(p)
+            }
+            picks = chosen
+            if let s = selected, !picks.contains(where: { $0.id == s }) { selected = nil }
+        } else {
+            let pool = (q.isEmpty ? store.routes : store.search(q).routes).filter(\.hasGeometry)
+            routePicks = Array(pool.filter { rt in rt.geometry.contains { r.contains($0) } }
+                .sorted { store.facts($0).fame > store.facts($1).fame }.prefix(15))
+            if let s = selected, !routePicks.contains(where: { $0.id == s }) { selected = nil }
+        }
+    }
+
+    private func score(_ p: DiscoverPlace) -> Double {
+        (p.fame ?? 0) + (p.photos.isEmpty ? 0 : 0.3) + (p.hasRealName ? 0.1 : 0)
+    }
+}
+
+// MARK: - Map pieces
+
+private extension PlaceCategory {
+    /// Map pin colour by kind of place: water blue, mountains green, heritage gold, everything else violet.
+    var mapTint: Color {
+        switch self {
+        case .lake, .waterfall, .beach, .waterfront: Hue.sky
+        case .viewpoint, .mountainPass, .peak, .valley, .hillStation, .hillRoad: Hue.sage
+        case .forest, .nationalPark: Hue.teal
+        case .historical, .fort, .temple: Hue.honey
+        default: Hue.periwinkle
+        }
+    }
+}
+
+private struct PlacePin: View {
+    let place: DiscoverPlace
+    let on: Bool
+    var body: some View {
+        VStack(spacing: 4) {
+            Image(systemName: place.category.symbol)
+                .font(.system(size: on ? 15 : 12, weight: .bold)).foregroundStyle(.white)
+                .frame(width: on ? 38 : 28, height: on ? 38 : 28)
+                .background(place.category.mapTint, in: Circle())
+                .overlay(Circle().strokeBorder(.white, lineWidth: on ? 3 : 2))
+                .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+            if on {
+                Text(place.name).cvText(12, .semibold, color: .white, inter: true).lineLimit(1)
+                    .padding(.horizontal, 8).frame(height: 22)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .fixedSize()
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: on)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct RouteStartPin: View {
+    let on: Bool
+    var body: some View {
+        Image(systemName: "flag.fill").font(.system(size: on ? 13 : 11, weight: .bold)).foregroundStyle(.white)
+            .frame(width: on ? 34 : 26, height: on ? 34 : 26)
+            .background(CV.route, in: Circle())
+            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+            .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: on)
+    }
+}
+
+private struct MiniPlaceCard: View {
+    let place: DiscoverPlace
+    let ride: String?
+    var body: some View {
+        HStack(spacing: 10) {
+            DiscoverImage(photo: place.photos.first, coord: place.coord, thumbWidth: 250)
+                .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(place.name).cvText(14, .semibold, color: CV.text, inter: true).lineLimit(1)
+                HStack(spacing: 4) {
+                    Circle().fill(place.category.mapTint).frame(width: 6, height: 6)
+                    Text(ride ?? place.category.label).cvText(12, color: CV.muted, inter: true).lineLimit(1)
                 }
             }
-            .padding(.horizontal, 20).padding(.bottom, 16)
-            .animation(.snappy, value: selection)
+            Spacer(minLength: 0)
         }
-        .toolbar(.hidden, for: .navigationBar)
+        .padding(8).frame(width: 230)
+        .liquidGlass(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+    }
+}
+
+private struct MiniRouteCard: View {
+    let route: DiscoverRoute
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(route.title).cvText(14, .semibold, color: CV.text, inter: true).lineLimit(1)
+            Text(route.estimate.map { "\(Int(($0.distanceM / 1000).rounded())) km · \(route.fromTo)" } ?? route.fromTo)
+                .cvText(12, color: CV.muted, inter: true).lineLimit(1)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12).frame(width: 230, alignment: .leading)
+        .liquidGlass(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+    }
+}
+
+private struct PlaceMapCard: View {
+    let place: DiscoverPlace
+    let ride: String?
+    var onClose: () -> Void
+    var onOpen: () -> Void
+    var body: some View {
+        HStack(spacing: 12) {
+            DiscoverImage(photo: place.photos.first, coord: place.coord, thumbWidth: 250)
+                .frame(width: 76, height: 76).clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(place.name).cvText(16, .bold, color: CV.text, inter: true).lineLimit(2)
+                Text("\(place.category.label) · \(place.region.components(separatedBy: ",")[0])")
+                    .cvText(12, color: CV.muted, inter: true).lineLimit(1)
+                if let ride { Text(ride).cvText(12, .semibold, color: place.category.mapTint, inter: true).lineLimit(1) }
+            }
+            Spacer(minLength: 4)
+            VStack(spacing: 8) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(CV.muted)
+                        .frame(width: 28, height: 28).background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                Button(action: onOpen) {
+                    Image(systemName: "arrow.right").font(.system(size: 13, weight: .bold)).foregroundStyle(CV.onAccent)
+                        .frame(width: 36, height: 36).background(Color.white, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .liquidGlass(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onOpen)
+        .padding(.horizontal, 16)
+    }
+}
+
+private struct RouteMapCard2: View {
+    let route: DiscoverRoute
+    var onClose: () -> Void
+    var onOpen: () -> Void
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                .font(.system(size: 18, weight: .semibold)).foregroundStyle(CV.route)
+                .frame(width: 52, height: 52).background(CV.route.opacity(0.15), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(route.title).cvText(16, .bold, color: CV.text, inter: true).lineLimit(2)
+                Text(route.fromTo).cvText(12, color: CV.muted, inter: true).lineLimit(1)
+                if let e = route.estimate {
+                    Text("\(Int((e.distanceM / 1000).rounded())) km · \(RouteTime.text(e.durationS))")
+                        .cvText(12, .semibold, color: CV.route, inter: true)
+                }
+            }
+            Spacer(minLength: 4)
+            VStack(spacing: 8) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(CV.muted)
+                        .frame(width: 28, height: 28).background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                Button(action: onOpen) {
+                    Image(systemName: "arrow.right").font(.system(size: 13, weight: .bold)).foregroundStyle(CV.onAccent)
+                        .frame(width: 36, height: 36).background(Color.white, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .liquidGlass(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onOpen)
+        .padding(.horizontal, 16)
+    }
+}
+
+private enum RouteTime {
+    static func text(_ s: Double) -> String {
+        let m = Int((s / 60).rounded()), h = m / 60
+        return h > 0 ? "\(h) h \(m % 60) min" : "\(m) min"
     }
 }
 

@@ -153,8 +153,8 @@ struct CVPrimaryButtonStyle: ButtonStyle {
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(enabled ? CV.onAccent : CV.dim)
             .frame(maxWidth: .infinity).frame(height: height)
-            .background(enabled ? CV.accent : CV.fill, in: Capsule())
-            .opacity(configuration.isPressed ? 0.82 : (enabled ? 1 : 0.6))
+            .liquidGlass(Capsule(), tint: enabled ? CV.accent : CV.fill)
+            .opacity(enabled ? 1 : 0.6)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
@@ -169,7 +169,7 @@ struct CVSecondaryButtonStyle: ButtonStyle {
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(enabled ? CV.accentLight : CV.dim)
             .frame(maxWidth: .infinity).frame(height: height)
-            .background(configuration.isPressed ? CV.fill : CV.elevated, in: Capsule())
+            .liquidGlass(Capsule())
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
@@ -182,5 +182,23 @@ struct CVPressStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.985 : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Liquid Glass
+
+extension View {
+    /// Apple's Liquid Glass (iOS 26+) for controls: buttons, pills, chips, bars. Falls back to frosted material on older iOS.
+    /// Use only on controls that float over content, not on content cards.
+    @ViewBuilder
+    func liquidGlass<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = true) -> some View {
+        if #available(iOS 26.0, *) {
+            let g: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
+            self.glassEffect(interactive ? g.interactive() : g, in: shape)
+        } else {
+            self.background(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.ultraThinMaterial), in: shape)
+                .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 1))
+                .environment(\.colorScheme, .dark)
+        }
     }
 }

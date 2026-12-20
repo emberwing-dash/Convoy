@@ -1,0 +1,690 @@
+{
+ "note": "Curated famous motorcycle rides. Only names are written here: build_routes.swift geocodes each stop with Apple's geocoder (checked against the stated state) and draws the road line with Apple Maps directions. 'season' is given only for high-altitude roads whose seasonal closure is widely documented; riders should still check current road status.",
+ "routes": [
+  {
+   "id": "manali-leh",
+   "title": "Manali – Leh Highway",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "high pass"
+   ],
+   "season": "Usually open Jun–Oct",
+   "stops": [
+    "Manali|Himachal Pradesh",
+    "Keylong|Himachal Pradesh",
+    "Jispa|Himachal Pradesh",
+    "Sarchu|Himachal Pradesh",
+    "Upshi|Ladakh",
+    "Leh|Ladakh"
+   ]
+  },
+  {
+   "id": "srinagar-leh",
+   "title": "Srinagar – Leh via Zoji La",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "high pass"
+   ],
+   "season": "Usually open May–Nov",
+   "stops": [
+    "Srinagar|Jammu and Kashmir",
+    "Sonamarg|Jammu and Kashmir",
+    "Drass|Ladakh",
+    "Lamayuru|Ladakh",
+    "Leh|Ladakh"
+   ]
+  },
+  {
+   "id": "leh-nubra",
+   "title": "Leh – Nubra Valley via Khardung La",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "high pass",
+    "desert"
+   ],
+   "stops": [
+    "Leh|Ladakh",
+    "Khardung|Ladakh",
+    "Diskit|Ladakh",
+    "Hunder|Ladakh"
+   ]
+  },
+  {
+   "id": "leh-pangong",
+   "title": "Leh – Pangong Tso via Chang La",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "high pass",
+    "lake"
+   ],
+   "stops": [
+    "Leh|Ladakh",
+    "Karu|Ladakh",
+    "Tangtse|Ladakh",
+    "Lukung|Ladakh"
+   ]
+  },
+  {
+   "id": "leh-tsomoriri",
+   "title": "Leh – Tso Moriri",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "lake"
+   ],
+   "stops": [
+    "Leh|Ladakh",
+    "Upshi|Ladakh",
+    "Chumathang|Ladakh",
+    "Korzok|Ladakh"
+   ]
+  },
+  {
+   "id": "leh-hanle",
+   "title": "Leh – Hanle",
+   "region": "Ladakh",
+   "tags": [
+    "mountain",
+    "desert"
+   ],
+   "stops": [
+    "Leh|Ladakh",
+    "Upshi|Ladakh",
+    "Nyoma|Ladakh",
+    "Hanle|Ladakh"
+   ]
+  },
+  {
+   "id": "shimla-kaza",
+   "title": "Shimla – Kaza via Kinnaur",
+   "region": "Spiti",
+   "tags": [
+    "mountain",
+    "river valley"
+   ],
+   "season": "Open most of the year; snow can close it in winter",
+   "stops": [
+    "Shimla|Himachal Pradesh",
+    "Narkanda|Himachal Pradesh",
+    "Rampur Bushahr|Himachal Pradesh",
+    "Reckong Peo|Himachal Pradesh",
+    "Nako|Himachal Pradesh",
+    "Tabo|Himachal Pradesh",
+    "Kaza|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "manali-kaza",
+   "title": "Manali – Kaza via Kunzum La",
+   "region": "Spiti",
+   "tags": [
+    "mountain",
+    "high pass"
+   ],
+   "season": "Usually open Jun–Oct",
+   "stops": [
+    "Manali|Himachal Pradesh",
+    "Losar|Himachal Pradesh",
+    "Kaza|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "kaza-villages",
+   "title": "Kaza – Key – Kibber – Langza",
+   "region": "Spiti",
+   "tags": [
+    "mountain",
+    "monastery"
+   ],
+   "stops": [
+    "Kaza|Himachal Pradesh",
+    "Key Monastery|Himachal Pradesh",
+    "Kibber|Himachal Pradesh",
+    "Langza|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "shimla-chitkul",
+   "title": "Shimla – Chitkul via Sangla",
+   "region": "Spiti",
+   "tags": [
+    "mountain",
+    "river valley"
+   ],
+   "stops": [
+    "Shimla|Himachal Pradesh",
+    "Narkanda|Himachal Pradesh",
+    "Rampur Bushahr|Himachal Pradesh",
+    "Sangla|Himachal Pradesh",
+    "Chitkul|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "jammu-srinagar",
+   "title": "Jammu – Srinagar Highway",
+   "region": "Kashmir",
+   "tags": [
+    "mountain"
+   ],
+   "stops": [
+    "Jammu|Jammu and Kashmir",
+    "Udhampur|Jammu and Kashmir",
+    "Banihal|Jammu and Kashmir",
+    "Srinagar|Jammu and Kashmir"
+   ]
+  },
+  {
+   "id": "srinagar-pahalgam",
+   "title": "Srinagar – Pahalgam",
+   "region": "Kashmir",
+   "tags": [
+    "valley",
+    "river"
+   ],
+   "stops": [
+    "Srinagar|Jammu and Kashmir",
+    "Anantnag|Jammu and Kashmir",
+    "Pahalgam|Jammu and Kashmir"
+   ]
+  },
+  {
+   "id": "srinagar-gulmarg",
+   "title": "Srinagar – Gulmarg",
+   "region": "Kashmir",
+   "tags": [
+    "mountain",
+    "meadow"
+   ],
+   "stops": [
+    "Srinagar|Jammu and Kashmir",
+    "Tangmarg|Jammu and Kashmir",
+    "Gulmarg|Jammu and Kashmir"
+   ]
+  },
+  {
+   "id": "chandigarh-manali",
+   "title": "Chandigarh – Manali",
+   "region": "Himachal",
+   "tags": [
+    "mountain",
+    "river valley"
+   ],
+   "stops": [
+    "Chandigarh|Chandigarh",
+    "Bilaspur|Himachal Pradesh",
+    "Mandi|Himachal Pradesh",
+    "Kullu|Himachal Pradesh",
+    "Manali|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "manali-jibhi",
+   "title": "Manali – Jibhi via Aut",
+   "region": "Himachal",
+   "tags": [
+    "forest",
+    "mountain"
+   ],
+   "stops": [
+    "Manali|Himachal Pradesh",
+    "Kullu|Himachal Pradesh",
+    "Banjar|Himachal Pradesh",
+    "Jibhi|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "pathankot-dharamshala",
+   "title": "Pathankot – Dharamshala – Palampur",
+   "region": "Himachal",
+   "tags": [
+    "mountain",
+    "tea garden"
+   ],
+   "stops": [
+    "Pathankot|Punjab",
+    "Kangra|Himachal Pradesh",
+    "Dharamshala|Himachal Pradesh",
+    "Palampur|Himachal Pradesh"
+   ]
+  },
+  {
+   "id": "rishikesh-kedarnath",
+   "title": "Rishikesh – Gaurikund (Kedarnath)",
+   "region": "Uttarakhand",
+   "tags": [
+    "mountain",
+    "pilgrimage",
+    "river valley"
+   ],
+   "stops": [
+    "Rishikesh|Uttarakhand",
+    "Devprayag|Uttarakhand",
+    "Rudraprayag|Uttarakhand",
+    "Guptkashi|Uttarakhand",
+    "Gaurikund|Uttarakhand"
+   ]
+  },
+  {
+   "id": "rishikesh-badrinath",
+   "title": "Rishikesh – Badrinath",
+   "region": "Uttarakhand",
+   "tags": [
+    "mountain",
+    "pilgrimage",
+    "river valley"
+   ],
+   "stops": [
+    "Rishikesh|Uttarakhand",
+    "Devprayag|Uttarakhand",
+    "Srinagar|Uttarakhand",
+    "Karnaprayag|Uttarakhand",
+    "Joshimath|Uttarakhand",
+    "Badrinath|Uttarakhand"
+   ]
+  },
+  {
+   "id": "rishikesh-chopta",
+   "title": "Rishikesh – Chopta",
+   "region": "Uttarakhand",
+   "tags": [
+    "mountain",
+    "forest"
+   ],
+   "stops": [
+    "Rishikesh|Uttarakhand",
+    "Rudraprayag|Uttarakhand",
+    "Ukhimath|Uttarakhand",
+    "Chopta|Uttarakhand"
+   ]
+  },
+  {
+   "id": "dehradun-chakrata",
+   "title": "Dehradun – Chakrata",
+   "region": "Uttarakhand",
+   "tags": [
+    "forest",
+    "mountain"
+   ],
+   "stops": [
+    "Dehradun|Uttarakhand",
+    "Kalsi|Uttarakhand",
+    "Chakrata|Uttarakhand"
+   ]
+  },
+  {
+   "id": "guwahati-tawang",
+   "title": "Guwahati – Tawang via Sela Pass",
+   "region": "Northeast",
+   "tags": [
+    "mountain",
+    "high pass",
+    "monastery"
+   ],
+   "stops": [
+    "Guwahati|Assam",
+    "Tezpur|Assam",
+    "Bhalukpong|Arunachal Pradesh",
+    "Bomdila|Arunachal Pradesh",
+    "Dirang|Arunachal Pradesh",
+    "Tawang|Arunachal Pradesh"
+   ]
+  },
+  {
+   "id": "guwahati-cherrapunji",
+   "title": "Guwahati – Shillong – Cherrapunji",
+   "region": "Northeast",
+   "tags": [
+    "hills",
+    "waterfalls"
+   ],
+   "stops": [
+    "Guwahati|Assam",
+    "Shillong|Meghalaya",
+    "Sohra|Meghalaya"
+   ]
+  },
+  {
+   "id": "shillong-dawki",
+   "title": "Shillong – Mawlynnong – Dawki",
+   "region": "Northeast",
+   "tags": [
+    "hills",
+    "river"
+   ],
+   "stops": [
+    "Shillong|Meghalaya",
+    "Pynursla|Meghalaya",
+    "Mawlynnong|Meghalaya",
+    "Dawki|Meghalaya"
+   ]
+  },
+  {
+   "id": "gangtok-tsomgo",
+   "title": "Gangtok – Tsomgo Lake",
+   "region": "Northeast",
+   "tags": [
+    "mountain",
+    "lake"
+   ],
+   "stops": [
+    "Gangtok|Sikkim",
+    "Tsomgo Lake|Sikkim"
+   ]
+  },
+  {
+   "id": "gangtok-lachen",
+   "title": "Gangtok – Lachen",
+   "region": "Northeast",
+   "tags": [
+    "mountain",
+    "river valley"
+   ],
+   "stops": [
+    "Gangtok|Sikkim",
+    "Mangan|Sikkim",
+    "Chungthang|Sikkim",
+    "Lachen|Sikkim"
+   ]
+  },
+  {
+   "id": "siliguri-darjeeling",
+   "title": "Siliguri – Darjeeling via Mirik",
+   "region": "Northeast",
+   "tags": [
+    "tea garden",
+    "hills"
+   ],
+   "stops": [
+    "Siliguri|West Bengal",
+    "Mirik|West Bengal",
+    "Darjeeling|West Bengal"
+   ]
+  },
+  {
+   "id": "agartala-udaipur",
+   "title": "Agartala – Udaipur – Neermahal",
+   "region": "Northeast",
+   "tags": [
+    "lake",
+    "heritage"
+   ],
+   "stops": [
+    "Agartala|Tripura",
+    "Udaipur|Tripura",
+    "Melaghar|Tripura"
+   ]
+  },
+  {
+   "id": "imphal-loktak",
+   "title": "Imphal – Loktak Lake",
+   "region": "Northeast",
+   "tags": [
+    "lake"
+   ],
+   "stops": [
+    "Imphal|Manipur",
+    "Bishnupur|Manipur",
+    "Moirang|Manipur"
+   ]
+  },
+  {
+   "id": "jaipur-jaisalmer",
+   "title": "Jaipur – Jaisalmer",
+   "region": "Rajasthan",
+   "tags": [
+    "desert",
+    "heritage"
+   ],
+   "stops": [
+    "Jaipur|Rajasthan",
+    "Ajmer|Rajasthan",
+    "Jodhpur|Rajasthan",
+    "Pokaran|Rajasthan",
+    "Jaisalmer|Rajasthan"
+   ]
+  },
+  {
+   "id": "udaipur-mountabu",
+   "title": "Udaipur – Kumbhalgarh – Mount Abu",
+   "region": "Rajasthan",
+   "tags": [
+    "hills",
+    "heritage"
+   ],
+   "stops": [
+    "Udaipur|Rajasthan",
+    "Kumbhalgarh|Rajasthan",
+    "Sirohi|Rajasthan",
+    "Mount Abu|Rajasthan"
+   ]
+  },
+  {
+   "id": "mumbai-goa-coastal",
+   "title": "Mumbai – Goa Coastal Road",
+   "region": "Konkan & Goa",
+   "tags": [
+    "coastal",
+    "beach"
+   ],
+   "stops": [
+    "Mumbai|Maharashtra",
+    "Alibag|Maharashtra",
+    "Dapoli|Maharashtra",
+    "Ratnagiri|Maharashtra",
+    "Malvan|Maharashtra",
+    "Panaji|Goa"
+   ]
+  },
+  {
+   "id": "pune-mahabaleshwar",
+   "title": "Pune – Mahabaleshwar",
+   "region": "Konkan & Goa",
+   "tags": [
+    "ghat",
+    "hills"
+   ],
+   "stops": [
+    "Pune|Maharashtra",
+    "Wai|Maharashtra",
+    "Panchgani|Maharashtra",
+    "Mahabaleshwar|Maharashtra"
+   ]
+  },
+  {
+   "id": "mumbai-malshej",
+   "title": "Mumbai – Malshej Ghat",
+   "region": "Konkan & Goa",
+   "tags": [
+    "ghat",
+    "waterfalls"
+   ],
+   "stops": [
+    "Mumbai|Maharashtra",
+    "Kalyan|Maharashtra",
+    "Murbad|Maharashtra",
+    "Malshej Ghat|Maharashtra"
+   ]
+  },
+  {
+   "id": "bengaluru-coorg",
+   "title": "Bengaluru – Coorg",
+   "region": "Karnataka",
+   "tags": [
+    "coffee",
+    "forest"
+   ],
+   "stops": [
+    "Bengaluru|Karnataka",
+    "Mysuru|Karnataka",
+    "Kushalnagar|Karnataka",
+    "Madikeri|Karnataka"
+   ]
+  },
+  {
+   "id": "bengaluru-chikmagalur",
+   "title": "Bengaluru – Chikmagalur",
+   "region": "Karnataka",
+   "tags": [
+    "coffee",
+    "hills"
+   ],
+   "stops": [
+    "Bengaluru|Karnataka",
+    "Hassan|Karnataka",
+    "Belur|Karnataka",
+    "Chikkamagaluru|Karnataka"
+   ]
+  },
+  {
+   "id": "mysuru-ooty",
+   "title": "Mysuru – Ooty via Bandipur",
+   "region": "Tamil Nadu",
+   "tags": [
+    "forest",
+    "ghat",
+    "wildlife"
+   ],
+   "stops": [
+    "Mysuru|Karnataka",
+    "Gundlupet|Karnataka",
+    "Gudalur|Tamil Nadu",
+    "Ooty|Tamil Nadu"
+   ]
+  },
+  {
+   "id": "pollachi-valparai",
+   "title": "Pollachi – Valparai (40 hairpins)",
+   "region": "Tamil Nadu",
+   "tags": [
+    "ghat",
+    "tea garden"
+   ],
+   "stops": [
+    "Pollachi|Tamil Nadu",
+    "Aliyar|Tamil Nadu",
+    "Valparai|Tamil Nadu"
+   ]
+  },
+  {
+   "id": "kochi-munnar",
+   "title": "Kochi – Munnar",
+   "region": "Kerala",
+   "tags": [
+    "tea garden",
+    "hills"
+   ],
+   "stops": [
+    "Kochi|Kerala",
+    "Kothamangalam|Kerala",
+    "Adimali|Kerala",
+    "Munnar|Kerala"
+   ]
+  },
+  {
+   "id": "udupi-agumbe",
+   "title": "Udupi – Agumbe Ghat",
+   "region": "Karnataka",
+   "tags": [
+    "ghat",
+    "rainforest"
+   ],
+   "stops": [
+    "Udupi|Karnataka",
+    "Hebri|Karnataka",
+    "Agumbe|Karnataka"
+   ]
+  },
+  {
+   "id": "madurai-kodaikanal",
+   "title": "Madurai – Kodaikanal",
+   "region": "Tamil Nadu",
+   "tags": [
+    "ghat",
+    "hills"
+   ],
+   "stops": [
+    "Madurai|Tamil Nadu",
+    "Batlagundu|Tamil Nadu",
+    "Kodaikanal|Tamil Nadu"
+   ]
+  },
+  {
+   "id": "chennai-pondicherry-ecr",
+   "title": "Chennai – Puducherry ECR",
+   "region": "Tamil Nadu",
+   "tags": [
+    "coastal",
+    "beach",
+    "heritage"
+   ],
+   "stops": [
+    "Chennai|Tamil Nadu",
+    "Mamallapuram|Tamil Nadu",
+    "Marakkanam|Tamil Nadu",
+    "Puducherry|Puducherry"
+   ]
+  },
+  {
+   "id": "chennai-yelagiri",
+   "title": "Chennai – Yelagiri",
+   "region": "Tamil Nadu",
+   "tags": [
+    "hills",
+    "hairpins"
+   ],
+   "stops": [
+    "Chennai|Tamil Nadu",
+    "Vellore|Tamil Nadu",
+    "Jolarpettai|Tamil Nadu",
+    "Yelagiri|Tamil Nadu"
+   ]
+  },
+  {
+   "id": "vizag-araku",
+   "title": "Visakhapatnam – Araku Valley",
+   "region": "East Coast",
+   "tags": [
+    "ghat",
+    "valley",
+    "coffee"
+   ],
+   "stops": [
+    "Visakhapatnam|Andhra Pradesh",
+    "Araku Valley|Andhra Pradesh"
+   ]
+  },
+  {
+   "id": "bhubaneswar-puri-konark",
+   "title": "Bhubaneswar – Puri – Konark Marine Drive",
+   "region": "East Coast",
+   "tags": [
+    "coastal",
+    "heritage"
+   ],
+   "stops": [
+    "Bhubaneswar|Odisha",
+    "Puri|Odisha",
+    "Konark|Odisha"
+   ]
+  },
+  {
+   "id": "bhopal-pachmarhi",
+   "title": "Bhopal – Pachmarhi",
+   "region": "Central India",
+   "tags": [
+    "hills",
+    "forest"
+   ],
+   "stops": [
+    "Bhopal|Madhya Pradesh",
+    "Hoshangabad|Madhya Pradesh",
+    "Pipariya|Madhya Pradesh",
+    "Pachmarhi|Madhya Pradesh"
+   ]
+  }
+ ]
+}

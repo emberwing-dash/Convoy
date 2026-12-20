@@ -45,6 +45,11 @@ struct RideNavView: View {
 
     @State private var isSheetExpanded = false
     @State private var isVoiceMuted = false
+    // Ride menu and settings shared with the free ride (RideHUD).
+    @State private var showMenu = false
+    @State private var takingPhoto = false
+    @AppStorage("ride.mapStyle") private var mapStyle = 0
+    @AppStorage("ride.buildings3D") private var buildings3D = true
 
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var isTrackingUser = true
@@ -83,8 +88,8 @@ struct RideNavView: View {
     }
 
     private var currentSpeedKmh: Int {
-        guard let s = locationService.currentLocation?.speed, s > 0 else { return 0 }
-        return Int(round(s * 3.6))
+        // 0 unless you're really moving (GPS drift while parked never shows as speed).
+        RideRecorder.shared.liveSpeedKmh(locationService.currentLocation)
     }
 
     private var remainingDistanceMeters: Double {
@@ -102,7 +107,7 @@ struct RideNavView: View {
             liveNavigationMap
 
             VStack(spacing: 0) {
-                topTurnBanner.padding(.top, 54).padding(.horizontal, 16)
+                topTurnBanner.padding(.top, 6).padding(.horizontal, 12)
 
                 // Honest sharing status (and, in Debug builds, the pack-alert test profile).
                 HStack(spacing: 8) {
@@ -140,40 +145,19 @@ struct RideNavView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
-                if phase != .arrived {
-                    HStack(alignment: .top) {
-                        Spacer()
-                        AppleMapsRightControls(
-                            isTrackingUser: isTrackingUser,
-                            isVoiceMuted: isVoiceMuted,
-                            hasConvoyRiders: !liveLocationManager.visibleRiders.isEmpty,
-                            onRecentre: { recentreOnUser() },
-                            onFocusConvoy: { focusOnConvoy() },
-                            onToggleVoice: {
-                                isVoiceMuted.toggle()
-                                NavigationVoice.shared.isMuted = isVoiceMuted
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            },
-                            onSOS: { startSOS() }
-                        )
-                        .padding(.trailing, 16).padding(.top, 10)
-                    }
-                }
-
                 Spacer()
 
-                if !isSheetExpanded && phase != .arrived {
+                if phase != .arrived {
                     HStack(alignment: .bottom) {
-                        AppleMapsSpeedometer(speed: currentSpeedKmh)
-                            .padding(.leading, 16).padding(.bottom, 10)
+                        speedBadge
                         Spacer()
+                        sideControls
                     }
+                    .padding(.horizontal, 16).padding(.bottom, 14)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    navBottomBar
                 }
-
-                if phase != .arrived { appleMapsBottomSheetView }
             }
-            .ignoresSafeArea(edges: .bottom)
 
             if alert != .none {
                 VStack {
@@ -192,7 +176,7 @@ struct RideNavView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if panel != .none {
+            if panel != .none && panel != .endRide {
                 Color.black.opacity(0.55).ignoresSafeArea()
                     .onTapGesture { panel = .none }
                     .transition(.opacity)
@@ -233,6 +217,15 @@ struct RideNavView: View {
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
+        .rideMenuSheet(isPresented: $showMenu) { navMenuContent }
+        .fullScreenCover(isPresented: $takingPhoto) {
+            CameraCapture { data in
+                takingPhoto = false
+                guard let data else { return }
+                app.activeRideMedia.append(RideMediaItem(rideId: currentRide?.id, type: .photo, photoData: data))
+            }
+            .ignoresSafeArea()
+        }
         .onAppear {
             session.isNavVisible = true
             session.markFeedSeen()
@@ -559,8 +552,7 @@ struct RideNavView: View {
                 }
             }
         }
-        .mapStyle(.standard(elevation: .realistic,
-                            pointsOfInterest: .including([.gasStation, .restaurant])))
+        .mapStyle(RideHUD.mapStyle(mapStyle, buildings3D: buildings3D, poi: .including([.gasStation, .restaurant])))
         .ignoresSafeArea()
         .simultaneousGesture(
             DragGesture().onChanged { _ in isTrackingUser = false }
@@ -732,28 +724,108 @@ struct RideNavView: View {
         }
     }
 
-    private var appleMapsBottomSheetView: some View {
-        AppleMapsBottomSheet(
-            arrivalTime: arrivalTimeString,
-            durationValue: durationStat.value,
-            durationUnit: durationStat.unit,
-            distanceValue: distanceStat.value,
-            distanceUnit: distanceStat.unit,
-            destinationName: destinationName,
-            quickStop: stop?.0,
-            riderCount: max(currentRide?.acceptedRiders.count ?? 1, liveLocationManager.visibleRiders.count + 1),
-            isExpanded: $isSheetExpanded,
-            isVoiceMuted: isVoiceMuted,
-            onAddStop: { panel = .addStop },
-            onRiders: { panel = .riders },
-            onShareETA: { shareETA() },
-            onSOS: { startSOS() },
-            onVoiceToggle: {
-                isVoiceMuted.toggle()
-                NavigationVoice.shared.isMuted = isVoiceMuted
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            },
-            onEndRoute: { panel = .endRide })
+    // MARK: - Ride HUD (shared style with the free ride)
+
+    private var isGroupRide: Bool { (currentRide?.acceptedRiders.count ?? 1) > 1 }
+    private var ridersOnMap: Int { max(currentRide?.acceptedRiders.count ?? 1, liveLocationManager.visibleRiders.count + 1) }
+
+    private var navStats: [RideStat] {
+        [RideStat(value: arrivalTimeString, label: "arrival"),
+         RideStat(value: durationStat.value, label: durationStat.unit),
+         RideStat(value: distanceStat.value, label: distanceStat.unit)]
+    }
+
+    private var navBottomBar: some View {
+        RideBottomBar(isPaused: RideRecorder.shared.isPaused, stats: navStats,
+                      onPause: {
+                          if RideRecorder.shared.isPaused { RideRecorder.shared.resume() } else { RideRecorder.shared.pause() }
+                      },
+                      onMenu: { showMenu = true })
+    }
+
+    /// Current speed, in the same card style as the rest of the ride screen.
+    private var speedBadge: some View {
+        // Re-read every second so the speed drops to 0 when you stop, even if no new fix arrives.
+        TimelineView(.periodic(from: .now, by: 1)) { _ in speedFace }
+    }
+
+    private var speedFace: some View {
+        VStack(spacing: 0) {
+            Text("\(currentSpeedKmh)")
+                .font(.system(size: 34, weight: .heavy, design: .rounded)).monospacedDigit()
+                .foregroundStyle(CV.text).contentTransition(.numericText())
+                .lineLimit(1).minimumScaleFactor(0.6)
+            Text("km/h").cvText(12, .bold, color: CV.route, inter: true)
+        }
+        .frame(width: 84, height: 84)
+        .background(RideHUD.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(currentSpeedKmh) kilometres per hour")
+    }
+
+    private var sideControls: some View {
+        VStack(spacing: 12) {
+            if !isTrackingUser {
+                RideSideButton(symbol: "location.fill", tint: CV.route, label: "Re-centre on me") { recentreOnUser() }
+            }
+            if !liveLocationManager.visibleRiders.isEmpty {
+                RideSideButton(symbol: "person.3.fill", label: "Show the group") { focusOnConvoy() }
+            }
+            RideSideButton(symbol: isVoiceMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                           tint: isVoiceMuted ? CV.muted : CV.text,
+                           label: isVoiceMuted ? "Turn voice guidance on" : "Mute voice guidance") { toggleVoice() }
+            RideMusicButton()
+            RideSOSButton { startSOS() }
+        }
+    }
+
+    private func toggleVoice() {
+        isVoiceMuted.toggle()
+        NavigationVoice.shared.isMuted = isVoiceMuted
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    private var endTitle: String { !isGroupRide ? "End ride" : isOrganiser ? "End for everyone" : "Leave ride" }
+
+    @ViewBuilder private var navMenuContent: some View {
+        RideMenuHeader(stats: navStats) { showMenu = false; startSOS() }
+        RideMenuSection {
+            RideMenuRow(symbol: "fuelpump", title: "Find fuel nearby") { showMenu = false; panel = .category(.fuel) }
+            RideMenuDivider()
+            RideMenuRow(symbol: "mappin.and.ellipse", title: "Add a stop",
+                        trailing: stop.map { $0.0.name }) { showMenu = false; panel = .addStop }
+            if isGroupRide || !liveLocationManager.visibleRiders.isEmpty {
+                RideMenuDivider()
+                RideMenuRow(symbol: "person.3", title: "Riders", trailing: "\(ridersOnMap)") { showMenu = false; panel = .riders }
+            }
+        }
+        RideMenuSection {
+            RideMenuRow(symbol: "clock.arrow.circlepath", title: "Share ETA") { showMenu = false; shareETA() }
+            RideMenuDivider()
+            if let url = RideHUD.shareURL(locationService.currentLocation?.coordinate) {
+                ShareLink(item: url, subject: Text("My location"),
+                          message: Text("I'm riding to \(destinationName) with Convoy. This is where I am right now.")) {
+                    RideMenuLabel(symbol: "square.and.arrow.up", title: "Share my location")
+                }
+                .buttonStyle(.plain)
+                RideMenuDivider()
+            }
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                RideMenuRow(symbol: "camera", title: "Take a photo",
+                            trailing: app.activeRideMedia.isEmpty ? nil : "\(app.activeRideMedia.count)") {
+                    showMenu = false; takingPhoto = true
+                }
+                RideMenuDivider()
+            }
+            RideMenuRow(symbol: "drop", title: "Log a fill-up") { showMenu = false; app.push(.logFillUp) }
+        }
+        RideMenuSection {
+            RideMenuToggle(symbol: "speaker.wave.2", title: "Voice guidance", subtitle: "Spoken turns and alerts",
+                           isOn: Binding(get: { !isVoiceMuted }, set: { on in if on == isVoiceMuted { toggleVoice() } }))
+        }
+        RideMapStyleSection(style: $mapStyle, buildings3D: $buildings3D)
+        RideEndButton(title: endTitle) { showMenu = false; panel = .endRide }
     }
 
     // MARK: - Alert view
@@ -1198,60 +1270,21 @@ struct RideNavView: View {
     }
 
     private var endRideDialog: some View {
-        let groupRide = (currentRide?.acceptedRiders.count ?? 1) > 1
         let organiser = isOrganiser
-        let title = !groupRide ? "End ride?" : organiser ? "End the ride for everyone?" : "Leave the ride?"
-        let detail = !groupRide ? "End navigation to \(destinationName)? Your trip summary will be saved."
-            : organiser ? "Every rider's navigation and location sharing will stop, and everyone gets the ride summary."
+        let title = !isGroupRide ? "End your ride?" : organiser ? "End the ride for everyone?" : "Leave the ride?"
+        let detail = !isGroupRide ? "This saves your ride to \(destinationName) and stops GPS tracking."
+            : organiser ? "Every rider's navigation and location sharing stops, and everyone gets the ride summary."
             : "You'll stop navigating and sharing your location. The group carries on without you."
-        return ZStack {
-            Color.black.opacity(0.65).ignoresSafeArea()
-                .onTapGesture { panel = .none }
-            VStack(spacing: 0) {
-                IconBadge(symbol: organiser || !groupRide ? "flag.checkered" : "figure.walk.departure",
-                          color: organiser || !groupRide ? CV.danger : Hue.honey, size: 56)
-                    .padding(.top, 24)
-                Text(title).cvText(21, .bold, inter: true).multilineTextAlignment(.center)
-                    .padding(.top, 16).padding(.horizontal, 20)
-                Text(detail)
-                    .cvText(14, color: CV.text.opacity(0.6), lineHeight: 20, inter: true)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
-                if let err = session.endError {
-                    Label(err, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Hue.honey)
-                        .padding(.horizontal, 24).padding(.top, 10)
-                }
-                Button { finish() } label: {
-                    HStack(spacing: 8) {
-                        if session.phase == .ending { ProgressView().tint(.white) }
-                        Text(!groupRide ? "End ride" : organiser ? "End for everyone" : "Leave ride")
-                            .cvText(15, .bold, color: .white, inter: true)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .background(organiser || !groupRide ? CV.danger : Color(hex: 0x8A5A12),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(session.phase == .ending)
-                .padding(.horizontal, 24)
-                .padding(.top, 20)
-                Button { session.endError = nil; panel = .none } label: {
-                    Text("Keep riding")
-                        .cvText(14, .semibold, color: CV.text.opacity(0.8), inter: true)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 6).padding(.bottom, 14)
-            }
-            .frame(maxWidth: 350)
-            .navCard(28, fill: CV.surface)
-            .shadow(color: .black.opacity(0.5), radius: 24)
-            .padding(.horizontal, 20)
-        }
+        return RideEndCard(title: title, message: detail,
+                           tiles: RideEndTile.fromRecording(startedAt: session.startedAt),
+                           confirmTitle: endTitle,
+                           confirmColor: organiser || !isGroupRide ? Color(hex: 0xFF5F5F) : Color(hex: 0x8A5A12),
+                           busy: session.phase == .ending, error: session.endError,
+                           onConfirm: {
+                               if RideRecorder.shared.isPaused { RideRecorder.shared.resume() }
+                               finish()
+                           },
+                           onCancel: { session.endError = nil; panel = .none })
     }
 
     /// Organiser (by account id) ends the ride for everyone; any other rider only leaves.

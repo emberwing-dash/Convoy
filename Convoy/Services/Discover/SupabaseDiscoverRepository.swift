@@ -4,38 +4,22 @@ import Foundation
 import CoreLocation
 
 final class SupabaseDiscoverRepository: DiscoverRepository {
-    private let placesList: [DiscoverPlace]
-    private let routesList: [DiscoverRoute]
+    /// Decoding the bundled catalogue (~13k places, ~8 MB of JSON) takes long enough to freeze the UI,
+    /// so it runs off the main thread, started as soon as the repository exists.
+    private let catalogue: Task<([DiscoverPlace], [DiscoverRoute]), Never>
     private let collectionsList: [ScenicCollection]
 
+    /// The real catalogue only: the embedded 490, the bundled nationwide places and the curated routes.
+    /// Sample data (MockDiscoverRepository) is for unit tests and is never mixed in, even in Debug builds.
     init() {
-        #if DEBUG
-        let mock = MockDiscoverRepository()
-        let mockPlaces = mock.placesList
-        let mockRoutes = mock.routesList
-        let mockCols = mock.collectionsList
-        #else
-        let mockPlaces: [DiscoverPlace] = []
-        let mockRoutes: [DiscoverRoute] = []
-        let mockCols: [ScenicCollection] = []
-        #endif
-
-        // Combine verified 490-destination catalogue with mock places, prioritizing verified catalogue
-        var combined = DiscoverSeed.places
-        let existingIds = Set(combined.map(\.id))
-        for mp in mockPlaces {
-            if !existingIds.contains(mp.id) {
-                combined.append(mp)
-            }
-        }
-        self.placesList = combined
-        self.routesList = mockRoutes
-        self.collectionsList = mockCols
+        self.catalogue = Task.detached(priority: .userInitiated) { (DiscoverSeed.places, DiscoverSeed.bundledRoutes) }
+        self.collectionsList = []
     }
 
     // MARK: - Places
 
     func places(_ q: PlaceQuery) async throws -> Page<DiscoverPlace> {
+        let placesList = await catalogue.value.0
         var r = placesList.filter { !$0.isClosed }
 
         if !q.categories.isEmpty {
@@ -66,13 +50,13 @@ final class SupabaseDiscoverRepository: DiscoverRepository {
     }
 
     func place(id: String) async throws -> DiscoverPlace? {
-        placesList.first { $0.id == id }
+        await catalogue.value.0.first { $0.id == id }
     }
 
     // MARK: - Routes
 
     func routes(_ q: RouteQuery) async throws -> Page<DiscoverRoute> {
-        var r = routesList
+        var r = await catalogue.value.1
         if let t = q.text?.lowercased(), !t.isEmpty {
             r = r.filter {
                 ($0.title + " " + $0.fromTo + " " + $0.tags.joined(separator: " ") + " " + $0.stops.map(\.name).joined(separator: " "))
@@ -101,7 +85,7 @@ final class SupabaseDiscoverRepository: DiscoverRepository {
     }
 
     func route(id: String) async throws -> DiscoverRoute? {
-        routesList.first { $0.id == id }
+        await catalogue.value.1.first { $0.id == id }
     }
 
     func collections() async throws -> [ScenicCollection] {

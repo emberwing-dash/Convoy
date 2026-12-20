@@ -116,7 +116,7 @@ struct CircleBackButton: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(CV.text)
                 .frame(width: 44, height: 44)
-                .background(CV.elevated, in: Circle())
+                .liquidGlass(Circle())
         }
         .buttonStyle(.plain)
     }
@@ -244,10 +244,7 @@ struct RoundIconButton: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(tint ?? CV.text)
                 .frame(width: size, height: size)
-                .background(tint.map { $0.opacity(0.2) } ?? .clear, in: Circle())
-                .background(dark ? CV.elevated.opacity(0.94) : CV.glassFill, in: Circle())
-                .overlay(Circle().strokeBorder(CV.stroke, lineWidth: 1))
-                .shadow(color: .black.opacity(dark ? 0.3 : 0), radius: 8, y: 4)
+                .liquidGlass(Circle(), tint: tint.map { $0.opacity(0.22) })
         }
         .buttonStyle(.plain)
     }

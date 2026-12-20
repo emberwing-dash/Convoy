@@ -7,6 +7,7 @@ struct HomeView: View {
     @State private var withdrawTarget: Ride?
     @State private var withdrawing: UUID?
     @State private var withdrawError: String?
+    @State private var showSOS = ProcessInfo.processInfo.arguments.contains("-openSOS")
     private var weather: WeatherService { .shared }
 
     var body: some View {
@@ -28,7 +29,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
-                .padding(.bottom, 110)
+                .padding(.bottom, 24)
             }
             .coordinateSpace(name: "homeScroll")
             .scrollBounceBehavior(.basedOnSize)
@@ -92,7 +93,9 @@ struct HomeView: View {
         if fallback == nil, let from = rides.first?.plan.from, !from.isEmpty {
             fallback = await RideCoverService.shared.coordinate(named: from)?.cl
         }
-        guard let c = weather.bestCoordinate(fallback: fallback) else { return }
+        // Location allowed: always the rider's current position (waits briefly for a fix on a cold start).
+        // Only when location is off does Home fall back to a ride's start or the Discover city.
+        guard let c = await weather.currentPosition() ?? weather.bestCoordinate(fallback: fallback) else { return }
         await weather.refresh(near: c, force: force)
     }
 
@@ -103,6 +106,10 @@ struct HomeView: View {
             HStack(alignment: .center, spacing: 12) {
                 RiderGreeting(name: firstName)
                 Spacer(minLength: 0)
+                SOSHeaderButton { showSOS = true }
+                    .sheet(isPresented: $showSOS) {
+                        SOSSheet().presentationDragIndicator(.visible).presentationCornerRadius(32)
+                    }
                 HeaderControls(avatar: app.avatarImageData, name: app.displayName,
                                unread: app.unreadNotificationCount,
                                onBell: { app.push(.notifications) },
@@ -111,6 +118,14 @@ struct HomeView: View {
             if let w = weather.current {
                 WeatherCard(weather: w, place: weather.place)
                     .transition(.opacity.combined(with: .move(edge: .top)))
+                if let a = weather.attribution {
+                    Link(destination: a.legal) {
+                        AsyncImage(url: a.mark) { $0.resizable().scaledToFit() } placeholder: { Text(" Weather").font(.system(size: 11, weight: .semibold)) }
+                            .frame(height: 11).opacity(0.7)
+                    }
+                    .padding(.top, -10).padding(.leading, 4)
+                    .accessibilityLabel("Apple Weather, data sources")
+                }
             }
             HomeQuickActions(onPlan: { app.startNewPlan(); app.push(.planWho) },
                              onJoin: { app.push(.joinCode(nil)) })
@@ -148,7 +163,14 @@ struct HomeView: View {
         let later = Array(sorted.dropFirst().prefix(8))
         return VStack(alignment: .leading, spacing: 0) {
             if let next {
-                sectionTitle(next.departs > .now ? "Up next" : "Ready to roll")
+                sectionTitle({
+                    switch app.rideStage(next) {
+                    case .ridingHere, .live: return "Live now"
+                    case .waiting: return "Waiting to start"
+                    case .ready where next.departs <= .now: return "Ready to roll"
+                    default: return "Up next"
+                    }
+                }())
                     .padding(.top, 26)
                 HeroRideCard(ride: next) {
                     // A ride in progress opens straight onto the live map.
@@ -266,8 +288,7 @@ struct HomeView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(CV.text.opacity(0.8))
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.08), in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+                        .liquidGlass(Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -343,8 +364,7 @@ private struct HeaderControls: View {
             .accessibilityLabel("Profile")
         }
         .padding(4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .liquidGlass(Capsule())
     }
 }
 
@@ -437,7 +457,7 @@ struct HeroRideCard: View {
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 32, height: 32)
-                .background(.ultraThinMaterial, in: Circle())
+                .liquidGlass(Circle())
         }
     }
 }
@@ -452,10 +472,15 @@ struct RideCountdownPanel: View {
     var body: some View {
         let s = Int(ride.departs.timeIntervalSince(now))
         Group {
-            if ActiveRideSession.shared.isActive, ActiveRideSession.shared.rideId == ride.id { ridingNow }
-            else if s > 0 { countdown(s) }
-            else if now.timeIntervalSince(ride.departs) < 24 * 3600 || Calendar.current.isDateInToday(ride.departs) { rideDay(-s) }
-            else { overdue }
+            switch app.rideStage(ride, now: now) {
+            case .ridingHere: ridingNow
+            case .live: liveNow
+            case .scheduled, .waiting where s > 0: countdown(s)
+            case .waiting: waitingForAdmin
+            case .ready where s > 0: countdown(s)
+            case .ready where now.timeIntervalSince(ride.departs) < 24 * 3600 || Calendar.current.isDateInToday(ride.departs): rideDay(-s)
+            default: overdue
+            }
         }
     }
 
@@ -555,6 +580,37 @@ struct RideCountdownPanel: View {
             .background(Hue.sage, in: Capsule())
         }
         .padding(.horizontal, 14).frame(height: 68), tint: hue)
+    }
+
+    /// The admin started the ride; this phone hasn't joined yet.
+    private var liveNow: some View {
+        glass(HStack(spacing: 12) {
+            IconBadge(symbol: "location.fill", color: Hue.sage, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Ride is live").cvText(17, .bold, color: .white, tracking: -0.2, inter: true)
+                Text(app.isRideAdmin(ride) ? "Tap to get back on the map" : "\(ride.organiser) started it · join the pack")
+                    .cvText(12, .medium, color: .white.opacity(0.7), inter: true).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text(app.isRideAdmin(ride) ? "Resume" : "Join").cvText(14, .bold, color: CV.onAccent, inter: true)
+                .padding(.horizontal, 16).frame(height: 40)
+                .background(CV.accent, in: Capsule())
+        }
+        .padding(.horizontal, 14).frame(height: 68), tint: Hue.sage)
+    }
+
+    /// Departure time has passed but only the admin can start the ride.
+    private var waitingForAdmin: some View {
+        glass(HStack(spacing: 12) {
+            IconBadge(symbol: "hourglass", color: Hue.honey, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Waiting to start").cvText(17, .bold, color: .white, tracking: -0.2, inter: true)
+                Text("\(ride.organiser) starts the ride · you'll get a notification")
+                    .cvText(12, .medium, color: .white.opacity(0.7), inter: true).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).frame(height: 68))
     }
 
     private var overdue: some View {

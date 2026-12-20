@@ -140,16 +140,19 @@ enum Route: Hashable {
     case discoverRoutes(RouteCollection?), discoverPlaces, placeCategory(PlaceCategory)
     case placeDetail(String), routeDetail(String)
     case scenic, scenicCollection(String), surprise, surpriseFeed(SurpriseMode)
+    case explore(ExploreScope)
+    case hub(DiscoverHub)
     case planHandoff(PlanTarget)
     case planWho, pickCrews, pickFriends
     case planDetails, planMap, planRoutes, planReview, planCreated
     case rideDetails(UUID), pastRide(UUID)
-    case shareCard, rideStart, rideNav, rideComplete
+    case shareCard, rideStart, rideNav, rideComplete, instantRide
     case inviteCode(UUID)
     case notifications
     case riderProfile(UUID), rideRequests(UUID), allRiders
     case userSearch(SearchContext)
     case chatbot
+    case emergencyContacts, medicalID, sosHistory, emergencyQR
     case placeholder(String)
 }
 
@@ -168,6 +171,16 @@ enum RideMembershipStatus: Hashable {
 
 @Observable
 final class AppState {
+    /// Route for a launch-argument deep link. Debug builds also fall back to the sample routes.
+    private static func launchRoute(_ id: String) -> DiscoverRoute? {
+        if let r = DiscoverStore.shared.route(id) { return r }
+        #if DEBUG
+        return MockDiscoverRepository().routesList.first { $0.id == id }
+        #else
+        return nil
+        #endif
+    }
+
     enum Phase { case onboarding, main }
 
     var phase: Phase = .onboarding
@@ -278,8 +291,11 @@ final class AppState {
         if r.id == activeRideID { return false }
         if r.isCompleted { return true }
         if completedRides.contains(where: { $0.id == r.id }) { return true }
+        // Started by the admin: stays live until it is ended (a week's grace for rides nobody closed).
+        if r.tag == "Ongoing" { return r.departs.addingTimeInterval(7 * 24 * 3600) < .now }
+        // Never started: leaves Home a day after its ride time. It is not a past ride (see RideLifecycle).
         let ridingTime = max(r.plan.selected?.rawTime ?? 0, 3600)
-        return r.departs.addingTimeInterval(ridingTime + 12 * 3600) < .now
+        return r.departs.addingTimeInterval(ridingTime + 24 * 3600) < .now
     }
 
     /// Rides still ahead of you (or happening now), soonest first — what Home shows.
@@ -358,10 +374,40 @@ final class AppState {
             let routeName = ProcessInfo.processInfo.arguments[idx + 1]
             switch routeName {
             case "discoverMap": self.path.append(.discoverMap)
+            case "discoverSearch": self.tab = .discover; self.path.append(.discoverSearch)
             case "discoverPlaces": self.path.append(.discoverPlaces)
             case "discoverSaved": self.path.append(.discoverSaved)
             case "scenic": self.path.append(.scenic)
             case "surprise": self.path.append(.surprise)
+            case "exploreScenic": self.tab = .discover; self.path.append(.explore(.scenic))
+            case "exploreRoutes": self.tab = .discover; self.path.append(.explore(.routes))
+            case "routesHub": self.tab = .discover; self.path.append(.hub(.routes))
+            case "scenicHub": self.tab = .discover; self.path.append(.hub(.scenic))
+            case "essentials": self.tab = .discover; self.path.append(.hub(.essentials))
+            case "popular": self.tab = .discover; self.path.append(.hub(.popular))
+            case "weekend": self.tab = .discover; self.path.append(.hub(.weekend))
+            case "adventure": self.tab = .discover; self.path.append(.hub(.adventure))
+            case "routeShelf":
+                self.tab = .discover
+                let n = idx + 2 < ProcessInfo.processInfo.arguments.count ? ProcessInfo.processInfo.arguments[idx + 2] : "weekend"
+                self.path.append(.hub(.routeShelf(RouteShelf(rawValue: n) ?? .weekend)))
+            case "scenicKind":
+                self.tab = .discover
+                let n = idx + 2 < ProcessInfo.processInfo.arguments.count ? ProcessInfo.processInfo.arguments[idx + 2] : "waterfalls"
+                self.path.append(.hub(.scenicKind(ScenicKind(rawValue: n) ?? .waterfalls)))
+            case "exploreRegion":
+                self.tab = .discover
+                let name = idx + 2 < ProcessInfo.processInfo.arguments.count ? ProcessInfo.processInfo.arguments[idx + 2] : "Ladakh"
+                self.path.append(.explore(.region(ExploreRegion(rawValue: name) ?? .ladakh)))
+            case "placeDetail":
+                self.tab = .discover
+                if idx + 2 < ProcessInfo.processInfo.arguments.count { self.path.append(.placeDetail(ProcessInfo.processInfo.arguments[idx + 2])) }
+            case "routeDetail":
+                self.tab = .discover
+                if idx + 2 < ProcessInfo.processInfo.arguments.count { self.path.append(.routeDetail(ProcessInfo.processInfo.arguments[idx + 2])) }
+            case "medicalID": self.path.append(.medicalID)
+            case "emergencyContacts": self.path.append(.emergencyContacts)
+            case "emergencyQR": self.path.append(.emergencyQR)
             case "joinCode":
                 self.tab = .ride
                 self.path.append(.joinCode())
@@ -408,8 +454,7 @@ final class AppState {
                     let kindArg = ProcessInfo.processInfo.arguments[idx + 2]
                     let targetId = ProcessInfo.processInfo.arguments[idx + 3]
                     if kindArg == "route" {
-                        let r = DiscoverStore.shared.route(targetId)
-                            ?? MockDiscoverRepository().routesList.first { $0.id == targetId }
+                        let r = Self.launchRoute(targetId)
                         if let r {
                             let seed = r.planSeed(start: r.start.name, startCoord: r.start.coord)
                             self.startPlan(seed)
@@ -422,8 +467,7 @@ final class AppState {
                     let kindArg = ProcessInfo.processInfo.arguments[idx + 2]
                     let targetId = ProcessInfo.processInfo.arguments[idx + 3]
                     if kindArg == "route" {
-                        let r = DiscoverStore.shared.route(targetId)
-                            ?? MockDiscoverRepository().routesList.first { $0.id == targetId }
+                        let r = Self.launchRoute(targetId)
                         if let r {
                             let seed = r.planSeed(start: r.start.name, startCoord: r.start.coord)
                             self.startPlan(seed)
@@ -436,8 +480,7 @@ final class AppState {
                     let kindArg = ProcessInfo.processInfo.arguments[idx + 2]
                     let targetId = ProcessInfo.processInfo.arguments[idx + 3]
                     if kindArg == "route" {
-                        let r = DiscoverStore.shared.route(targetId)
-                            ?? MockDiscoverRepository().routesList.first { $0.id == targetId }
+                        let r = Self.launchRoute(targetId)
                         if let r {
                             let seed = r.planSeed(start: r.start.name, startCoord: r.start.coord)
                             self.startPlan(seed)
@@ -934,6 +977,7 @@ final class AppState {
         await PushNotificationManager.shared.unregisterCurrentDevice()
         NotificationService.shared.clearAll()
         await social.reset()
+        SafetyStore.shared.reset()
         RideRecorder.shared.clearAll()
         RideCoverStore.shared.clearAll()
         lastRideLog = nil

@@ -81,6 +81,8 @@ struct FriendButton: View {
     @Environment(AppState.self) private var app
     let riderId: UUID
     var compact = false
+    /// Small pill for suggestion cards (Instagram-style "Add" button).
+    var mini = false
     @State private var error: String?
 
     var body: some View {
@@ -104,16 +106,17 @@ struct FriendButton: View {
             ZStack {
                 if busy { ProgressView().tint(filled ? CV.onAccent : CV.text) }
                 else {
-                    HStack(spacing: 6) {
-                        Image(systemName: icon).font(.system(size: compact ? 12 : 13, weight: .semibold))
-                        Text(title).font(.system(size: compact ? 14 : 15, weight: .semibold))
+                    HStack(spacing: 5) {
+                        Image(systemName: icon).font(.system(size: mini ? 11 : compact ? 12 : 13, weight: .semibold))
+                        Text(mini && state == .none ? "Add" : title).font(.system(size: mini ? 13 : compact ? 14 : 15, weight: .semibold))
                     }
-                    .foregroundStyle(filled ? CV.onAccent : CV.text)
+                    .foregroundStyle(mini ? (filled ? Color(hex: 0x8CC8FF) : CV.text) : (filled ? CV.onAccent : CV.text))
                 }
             }
-            .frame(maxWidth: .infinity).frame(height: compact ? 36 : 40)
-            .background(filled ? Color.white : Color.white.opacity(0.08), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(filled ? 0 : 0.14), lineWidth: 1))
+            .frame(maxWidth: .infinity).frame(height: mini ? 32 : compact ? 36 : 40)
+            // Mini: a soft tinted pill (not a loud solid fill) so a list of them stays calm.
+            .background(mini ? (filled ? Color(hex: 0x0A84FF).opacity(0.16) : Color.white.opacity(0.06)) : (filled ? Color.white : Color.white.opacity(0.08)), in: Capsule())
+            .overlay(Capsule().strokeBorder(mini && filled ? Color(hex: 0x0A84FF).opacity(0.35) : Color.white.opacity(filled ? 0 : 0.14), lineWidth: 1))
         }
         .buttonStyle(.plain)
         .disabled(busy)
@@ -171,7 +174,6 @@ struct CapsuleTag: View {
     var dot = false
     var body: some View {
         HStack(spacing: 6) {
-            if dot { Circle().fill(color).frame(width: 7, height: 7) }
             Text(text).cvText(11, .bold, color: color, tracking: 0.6, inter: true)
         }
         .padding(.horizontal, 10).padding(.vertical, 5)

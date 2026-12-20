@@ -88,7 +88,7 @@ struct BikeImageView: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(height: height)
                     .frame(maxWidth: .infinity)
-            } else if let customURL = imageURL, let url = URL(string: customURL) {
+            } else if let url = BikeDataset.url(imageURL) {
                 CachedImage(url: url)
                     .frame(height: height)
                     .frame(maxWidth: .infinity)
@@ -133,7 +133,7 @@ struct SmallBikeThumb: View {
                 Image(asset)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-            } else if let customURL = imageURL, let url = URL(string: customURL) {
+            } else if let url = BikeDataset.url(imageURL) {
                 CachedImage(url: url)
             } else if let datasetURL = DatasetAssetLookup.datasetURL(make: make, model: model) {
                 CachedImage(url: datasetURL)

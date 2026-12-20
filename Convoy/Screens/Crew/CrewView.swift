@@ -26,7 +26,7 @@ struct CrewView: View {
                     .padding(.top, 20)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.bottom, 110)
+                .padding(.horizontal, 20).padding(.bottom, 24)
             }
             .scrollIndicators(.hidden)
             .frame(maxWidth: .infinity)
@@ -68,8 +68,7 @@ struct CrewView: View {
             Button { composing = true } label: {
                 Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(CV.accent)
                     .frame(width: 44, height: 44)
-                    .background(Color.white.opacity(0.08), in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                    .liquidGlass(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Post to Crew")

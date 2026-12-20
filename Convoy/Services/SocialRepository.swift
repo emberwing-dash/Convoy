@@ -240,7 +240,13 @@ final class SocialRepository {
     func suggestions(limit: Int = 12) async throws -> [SuggestedRider] {
         nonisolated struct P: Encodable, Sendable { let p_limit: Int }
         let rows: [SuggestionRow] = try await call("suggested_riders", P(p_limit: limit))
-        return rows.map { $0.model }
+        return Self.excludingMe(rows.map { $0.model }, me: client.auth.currentUser?.id)
+    }
+
+    /// Never suggest or list the signed-in rider to themselves.
+    nonisolated static func excludingMe(_ riders: [SuggestedRider], me: UUID?) -> [SuggestedRider] {
+        guard let me else { return riders }
+        return riders.filter { $0.rider.id != me }
     }
 
     /// Fetches all active riders across Convoy for the community directory
@@ -255,7 +261,8 @@ final class SocialRepository {
                 .select()
                 .limit(limit)
                 .execute().value
-            return profiles.map { p in
+            let me = client.auth.currentUser?.id
+            return profiles.filter { $0.id != me }.map { p in
                 SuggestedRider(
                     rider: RiderRef(
                         id: p.id,

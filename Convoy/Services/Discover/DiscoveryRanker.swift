@@ -14,6 +14,8 @@ nonisolated struct RankingConfig: Codable, Hashable, Sendable {
     var maxSameCategoryRun = 2
     var radiusStepsKm: [Double] = [25, 50, 100, 250]
     var minResults = 12
+    /// Only the best-scored items take part in the exploration mix (keeps big catalogues fast).
+    var maxRanked = 800
     var skipCooldownDays: Double = 30
     var dedupeMeters: Double = 150
 
@@ -58,11 +60,24 @@ nonisolated enum DiscoveryRanker {
         let cooldown = config.skipCooldownDays * 86_400
         var kept: [RankCandidate] = []
         var seen = Set<String>()
+        // Near-duplicate check through a spatial grid (cells at least `dedupeMeters` wide), so it stays
+        // linear for a nationwide catalogue. Same result as comparing against every kept item.
+        struct Cell: Hashable { let y: Int, x: Int }
+        let cellDeg = max(config.dedupeMeters, 1) / 111_000
+        func cell(_ c: Coord) -> Cell { Cell(y: Int((c.lat / cellDeg).rounded(.down)), x: Int((c.lon / cellDeg).rounded(.down))) }
+        var grid: [Cell: [Coord]] = [:]
         for c in items.sorted(by: { ($0.popularity ?? $0.fame ?? 0) > ($1.popularity ?? $1.fame ?? 0) }) {
             guard c.isValid, c.coord.isValid, !c.isClosed, !seen.contains(c.id) else { continue }
             if let s = history.skipped[c.id], now.timeIntervalSince(s) < cooldown { continue }
-            if kept.contains(where: { $0.coord.distanceKm(to: c.coord) * 1000 < config.dedupeMeters }) { continue }
-            seen.insert(c.id); kept.append(c)
+            let k = cell(c.coord)
+            var tooClose = false
+            for dy in -1...1 where !tooClose {
+                for dx in -2...2 where !tooClose {   // longitude cells narrow with latitude (India ≤ 37°N)
+                    tooClose = grid[Cell(y: k.y + dy, x: k.x + dx)]?.contains { $0.distanceKm(to: c.coord) * 1000 < config.dedupeMeters } ?? false
+                }
+            }
+            if tooClose { continue }
+            seen.insert(c.id); kept.append(c); grid[k, default: []].append(c.coord)
         }
         return kept
     }
@@ -151,8 +166,9 @@ nonisolated enum DiscoveryRanker {
         }
         if mode == .scenic { pool = pool.filter { $0.scenic >= 0.8 } }
         let maxPop = pool.map { max($0.popularity ?? 0, $0.fame ?? 0) }.max() ?? 0
-        let scored = pool.map { ($0, score($0, origin: origin, mode: mode, history: history, maxPopularity: maxPop, config: config)) }
+        let scored = Array(pool.map { ($0, score($0, origin: origin, mode: mode, history: history, maxPopularity: maxPop, config: config)) }
             .sorted { $0.1 > $1.1 }
+            .prefix(config.maxRanked))
         // Controlled exploration: best matches, with every third slot an exploratory pick
         // sampled (score-weighted) from the lower-ranked remainder.
         let bestCount = Int((Double(scored.count) * (1 - config.explorationShare)).rounded(.up))
