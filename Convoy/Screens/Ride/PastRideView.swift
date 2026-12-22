@@ -9,6 +9,7 @@ struct PastRideView: View {
     let pastID: UUID
     @State private var posting = false
     @State private var studio = false
+    @State private var showReturnHome = false
     @State private var roster = RideRosterModel()
     @State private var showAllRiders = false
 
@@ -38,6 +39,7 @@ struct PastRideView: View {
                             notRecorded(r)
                             ridersCard
                         }
+                        returnHomeCard
                         TripRidersSection(rideId: pastID)
                         Color.clear.frame(height: 90)
                     }
@@ -65,6 +67,60 @@ struct PastRideView: View {
         .fullScreenCover(isPresented: $studio) {
             if let data = cardData { ShareStudioView(data: data, log: log) { studio = false } }
         }
+        .sheet(isPresented: $showReturnHome) {
+            ReturnHomeSheetView(
+                rideId: pastID,
+                rideParticipants: rodeWith.map {
+                    Rider(id: $0.id, name: $0.rider.name, avatarData: $0.rider.avatarData, status: .accepted)
+                }
+            )
+        }
+    }
+
+    // MARK: Return Home (optional, independent of official ride completion)
+
+    private var returnHomeCard: some View {
+        let me = app.backendUserId
+        let journey = me.flatMap { ReturnJourneyManager.shared.journey(for: pastID, riderId: $0) }
+        let confirmed = journey?.isConfirmedReached == true
+        let suggested = me.map { ReturnJourneyManager.shared.arrivalSuggestions.contains($0) } ?? false
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                IconBadge(
+                    symbol: confirmed ? "checkmark.shield.fill" : "house.fill",
+                    color: confirmed ? Hue.sage : Hue.honey,
+                    size: 42
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(confirmed ? "Reached home safely" : (journey != nil ? "Return tracking active" : "Heading home?"))
+                        .cvText(15, .bold, inter: true)
+                    Text(confirmed ? "You can optionally share your arrival message."
+                         : suggested ? "GPS suggests you're near home — tap to confirm."
+                         : "Optional private return tracking. Separation alerts stay off.")
+                        .cvText(12, color: CV.text.opacity(0.6), inter: true)
+                }
+                Spacer()
+                Button { showReturnHome = true } label: {
+                    Text(confirmed ? "View" : (journey != nil ? "Open" : "Track"))
+                        .cvText(13, .bold, color: CV.onAccent, inter: true)
+                        .padding(.horizontal, 14).frame(height: 32)
+                        .background(confirmed ? Hue.sage : Hue.honey, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if confirmed {
+                ShareLink(item: ReturnShareMessage.reachedHome) {
+                    Label("Share “Reached home safely!”", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Hue.sage)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .pxCard(radius: 20, tint: confirmed ? Hue.sage : Hue.honey)
     }
 
     // MARK: Chrome

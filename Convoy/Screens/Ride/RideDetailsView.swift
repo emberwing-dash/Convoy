@@ -60,6 +60,7 @@ struct RideDetailsView: View {
     @State private var changingCover = false
     /// Glass "Invite riders" sheet.
     @State private var showInvite = false
+    @State private var showMeetup = false
     /// Hero's offset inside the scroll view; drives the top bar's backdrop.
     @State private var heroMinY: CGFloat = 0
 
@@ -97,6 +98,9 @@ struct RideDetailsView: View {
 
                     VStack(spacing: 16) {
                         stats(ride: ride)
+                        if !app.isFinished(ride) && !ride.isSolo && ride.resolvedMeetupLocation != nil && app.rideStage(ride) != .live && app.rideStage(ride) != .ridingHere {
+                            meetupCard(ride: ride)
+                        }
                         if organisedByYou && !app.isFinished(ride) {
                             crewFeedCard(ride: ride)
                         }
@@ -159,6 +163,16 @@ struct RideDetailsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .sheet(isPresented: $showInvite) { InviteRidersSheet(ride: ride) }
+        .sheet(isPresented: $showMeetup) {
+            MeetupSheetView(ride: ride) {
+                Task {
+                    if await ActiveRideSession.shared.startOfficialRide(rideId: ride.id, app: app) {
+                        app.startRide(id: ride.id)
+                        app.push(.rideStart)
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showEditSheet) { RideEditSheet(ride: ride) { showEditSheet = false } }
         .sheet(isPresented: $openingToCrew) {
             NavigationStack {
@@ -182,6 +196,41 @@ struct RideDetailsView: View {
             Text(organisedByYou ? "This permanently deletes the ride for everyone on it."
                                 : "It disappears from your rides on this phone. The ride itself isn't changed.")
         }
+    }
+
+    // MARK: - Meetup coordination card
+
+    private func meetupCard(ride: Ride) -> some View {
+        let manager = MeetupManager.shared
+        let meetup = manager.rideId == ride.id ? manager.meetup : ride.resolvedMeetupLocation
+        let summary = manager.rideId == ride.id ? manager.summary : MeetupManager.Summary()
+        let subtitle: String = {
+            if manager.rideId == ride.id, summary.arrived + summary.ready > 0 {
+                return "\(summary.ready) ready · \(summary.arrived) arrived · navigate independently"
+            }
+            return "Navigate to \(meetup?.name ?? "meeting point") and check in"
+        }()
+
+        return HStack(spacing: 14) {
+            IconBadge(symbol: "mappin.and.ellipse", color: Hue.sky, size: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Meetup").cvText(15, .semibold, inter: true)
+                Text(subtitle).cvText(12, color: CV.text.opacity(0.55), inter: true).lineLimit(1)
+            }
+            Spacer()
+            Button { showMeetup = true } label: {
+                Text("Open")
+                    .cvText(13, .semibold, color: CV.onAccent, inter: true)
+                    .padding(.horizontal, 16)
+                    .frame(height: 34)
+                    .background(Hue.sky, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Hue.sky.opacity(0.28), lineWidth: 1))
     }
 
     // MARK: - Crew feed (admin)

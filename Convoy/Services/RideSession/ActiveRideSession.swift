@@ -48,23 +48,186 @@ final class ActiveRideSession {
     var endError: String?
     /// Whether this phone already told the group it arrived.
     private var announcedArrival = false
+    /// Non-nil when the official ride just ended and this rider may optionally track their return home.
+    private(set) var returnHomeRideId: UUID?
+    /// True when the rider opted into return-home tracking for `returnHomeRideId`.
+    private(set) var isReturnHomeTracking = false
+    /// Whether this phone is currently coordinating the meetup phase (no RallyCoordinator!).
+    private(set) var isMeetupActive = false
+    /// True once GPS suggests the rider is near their return destination (suggestion only, never safe).
+    private(set) var returnArrivalSuggested = false
 
     var isActive: Bool { phase == .active }
+    var lifecyclePhase: RideLifecyclePhase? { RideLifecycleManager.shared.phase }
 
     @ObservationIgnored private weak var app: AppState?
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var meetupDelayTask: Task<Void, Never>?
     @ObservationIgnored private var cardTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastTrackingWarning: Date = .distantPast
     @ObservationIgnored private var membersRefreshAt: Date = .distantPast
     @ObservationIgnored private var destination: CLLocation?
+    @ObservationIgnored private var returnSuggestionNotified = false
     private(set) var networkAvailable = true
 
     private var live: RideLiveLocationManager { .shared }
     private var location: LocationService { .shared }
+    private var lifecycle: RideLifecycleManager { .shared }
+    private var meetupManager: MeetupManager { .shared }
+    private var returnManager: ReturnJourneyManager { .shared }
 
-    // MARK: Start
+    // MARK: Phase A — Meetup (no RallyCoordinator)
+
+    /// Begins or resumes meetup coordination for a ride without starting separation monitoring.
+    func beginMeetup(rideId: UUID, app: AppState) async {
+        guard phase != .active || self.rideId != rideId else { return }
+        guard let ride = app.rides.first(where: { $0.id == rideId }),
+              let meetup = ride.resolvedMeetupLocation else { return }
+
+        self.app = app
+        self.rideId = rideId
+        isMeetupActive = true
+        isOrganiser = Self.isOrganiser(ride, me: app.backendUserId)
+
+        // Ensure separation monitoring is never running during meetup.
+        RallyCoordinator.shared.stop()
+
+        lifecycle.beginMeetup(rideId: rideId)
+        let participantIDs = ride.acceptedRiders.map(\.id)
+        meetupManager.configure(rideId: rideId, meetup: meetup, participantIDs: participantIDs, preserveExisting: true)
+
+        // Reuse the single location service (never creates duplicate CLLocationManager).
+        location.beginRideTracking()
+        location.onRideLocation = { [weak self] loc in self?.handle(loc) }
+
+        // Reuse the single Realtime channel for meetup status & presence.
+        live.allowedSenders = Set(participantIDs)
+        live.onUnknownSender = { [weak self] _ in self?.refreshMembers() }
+        live.onEvent = { [weak self] e in self?.receive(e) }
+        live.onRiderAppeared = { [weak self] _ in self?.broadcastMyMeetupStatus() }
+
+        if let me = await app.resolvedUserId() {
+            let isPrivate = await Self.privateChannelsEnabled()
+            await live.startSharing(rideId: rideId, userId: me, displayName: app.displayName, isPrivate: isPrivate, broadcastLocation: true)
+            if meetupManager.statuses[me] == nil {
+                meetupManager.setStatus(.approaching, for: me)
+            }
+            Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: meetupManager.status(for: me), locationSharingEnabled: true) }
+            if isOrganiser {
+                Task { try? await SupabaseManager.shared.transitionRideLifecycle(rideId: rideId, phase: .meetup, meetup: meetup) }
+            }
+            // Load any durable participant statuses already persisted on the backend.
+            await syncMeetupStatusesFromServer(rideId: rideId)
+        }
+
+        startMeetupDelayMonitor(ride: ride)
+    }
+
+    /// Explicit participant action: marks the signed-in rider as ready to start the official ride.
+    /// Arrival alone never marks a rider ready.
+    func markSelfReady() {
+        guard let rideId, let me = app?.backendUserId else { return }
+        guard meetupManager.markReady(riderId: me) else { return }
+        broadcastMyMeetupStatus()
+        Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: .ready, locationSharingEnabled: true) }
+    }
+
+    /// Explicit participant action: manually marks the signed-in rider as arrived at the meeting point.
+    func markSelfArrivedAtMeetup() {
+        guard let rideId, let me = app?.backendUserId else { return }
+        let current = meetupManager.status(for: me)
+        guard current == .approaching || current == .unknown else { return }
+        meetupManager.setStatus(.arrived, for: me)
+        broadcastMyMeetupStatus(eventKind: .meetupArrived)
+        Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: .arrived, locationSharingEnabled: true) }
+    }
+
+    /// Explicit participant action: marks the signed-in rider as not attending.
+    func markSelfNotAttending() {
+        guard let rideId, let me = app?.backendUserId else { return }
+        meetupManager.markNotAttending(riderId: me)
+        broadcastMyMeetupStatus()
+        Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: .notAttending, locationSharingEnabled: false) }
+        if isMeetupActive && phase == .idle {
+            Task { await stopMeetupLocal() }
+        }
+    }
+
+    /// Organiser/admin starts the official group ride without requiring every invited rider to arrive.
+    @discardableResult
+    func startOfficialRide(rideId: UUID, app: AppState) async -> Bool {
+        guard let ride = app.rides.first(where: { $0.id == rideId }) else { return false }
+        guard app.isRideAdmin(ride) || Self.isOrganiser(ride, me: app.backendUserId) else {
+            endError = "Only the organiser can start the official group ride."
+            return false
+        }
+        meetupDelayTask?.cancel(); meetupDelayTask = nil
+        isMeetupActive = false
+        lifecycle.ensureActive(rideId: rideId)
+        Task { try? await SupabaseManager.shared.transitionRideLifecycle(rideId: rideId, phase: .active, meetup: ride.resolvedMeetupLocation) }
+        await start(rideId: rideId, app: app)
+        return true
+    }
+
+    func stopMeetupLocal() async {
+        meetupDelayTask?.cancel(); meetupDelayTask = nil
+        isMeetupActive = false
+        if phase == .idle && !isReturnHomeTracking {
+            location.endRideTracking()
+            await live.stopSharing()
+            rideId = nil
+        }
+    }
+
+    private func startMeetupDelayMonitor(ride: Ride) {
+        meetupDelayTask?.cancel()
+        meetupDelayTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard let self, !Task.isCancelled, self.isMeetupActive, self.phase == .idle else { return }
+                guard self.isOrganiser else { continue }
+                let delayed = self.meetupManager.consumeDelayedRiderIDs(expectedDeparture: ride.departs)
+                guard !delayed.isEmpty else { continue }
+                let names = delayed.map { id in
+                    ride.riders.first(where: { $0.id == id })?.name ?? "A rider"
+                }
+                let meetupName = self.meetupManager.meetup?.name ?? "the meeting point"
+                await NotificationService.shared.post(
+                    .meetupDelayed(names: names, meetupName: meetupName),
+                    id: "meetup_delayed_\(ride.id.uuidString)"
+                )
+            }
+        }
+    }
+
+    private func broadcastMyMeetupStatus(eventKind: RideWireEvent.Kind = .meetupStatus) {
+        guard let app, let me = app.backendUserId, isMeetupActive || phase == .active else { return }
+        let status = meetupManager.status(for: me)
+        Task {
+            await live.sendEvent(RideWireEvent(
+                kind: eventKind,
+                senderId: me,
+                senderName: app.displayName,
+                participantStatus: status
+            ))
+        }
+    }
+
+    private func syncMeetupStatusesFromServer(rideId: UUID) async {
+        guard let rows = try? await SupabaseManager.shared.fetchParticipantRideStatuses(rideId: rideId) else { return }
+        for row in rows {
+            guard let st = ParticipantRideStatus(rawValue: row.status) else { continue }
+            if st.isReturnStatus {
+                returnManager.recordRemoteStatus(st, rideId: rideId, riderId: row.user_id)
+            } else {
+                meetupManager.setStatus(st, for: row.user_id)
+            }
+        }
+    }
+
+    // MARK: Phase B — Active Group Ride (Start)
 
     /// Starts (or resumes) the session for a ride. Safe to call again for the same ride.
     func start(rideId: UUID, app: AppState) async {
@@ -72,10 +235,17 @@ final class ActiveRideSession {
         if phase == .active { await stopLocal() }
         guard let ride = app.rides.first(where: { $0.id == rideId }) else { return }
 
+        meetupDelayTask?.cancel(); meetupDelayTask = nil
+        isMeetupActive = false
+        isReturnHomeTracking = false
+        returnArrivalSuggested = false
+        returnSuggestionNotified = false
+
         self.app = app
         self.rideId = rideId
         phase = .active
         startedAt = startedAt ?? Date()
+        lifecycle.ensureActive(rideId: rideId, at: startedAt!)
         isOrganiser = Self.isOrganiser(ride, me: app.backendUserId)
         // The phone's ride cache doesn't keep the organiser id, so ask the server who organises the ride
         // and whether it exists there at all. Only a ride the server doesn't know is "not shared".
@@ -108,10 +278,13 @@ final class ActiveRideSession {
                                       riderCount: ride.acceptedRiders.count, isHost: isOrganiser)
         }
 
-        // 3. Pack monitoring.
-        RallyCoordinator.shared.start(app: app, rideId: rideId)
+        // 3. Pack monitoring — ONLY in `.active`.
+        if lifecycle.isActiveRide {
+            RallyCoordinator.shared.start(app: app, rideId: rideId)
+        }
 
         // 4. Live link.
+        live.setLocationBroadcastEnabled(true)
         live.allowedSenders = Set(ride.acceptedRiders.map(\.id))
         live.onUnknownSender = { [weak self] _ in self?.refreshMembers() }
         live.onEvent = { [weak self] e in self?.receive(e) }
@@ -126,7 +299,12 @@ final class ActiveRideSession {
         }
         if sharesLive, let me = await app.resolvedUserId() {
             let isPrivate = await Self.privateChannelsEnabled()
-            await live.startSharing(rideId: rideId, userId: me, displayName: app.displayName, isPrivate: isPrivate)
+            await live.startSharing(rideId: rideId, userId: me, displayName: app.displayName, isPrivate: isPrivate, broadcastLocation: true)
+            meetupManager.setStatus(.riding, for: me)
+            Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: .riding, locationSharingEnabled: true) }
+            if isOrganiser {
+                Task { try? await SupabaseManager.shared.transitionRideLifecycle(rideId: rideId, phase: .active, meetup: ride.resolvedMeetupLocation) }
+            }
             if let loc = location.currentLocation {
                 live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
             }
@@ -169,6 +347,11 @@ final class ActiveRideSession {
             endError = "Couldn't end the ride — check your connection and try again."
             return
         }
+        // Stop pack monitoring immediately when the official group ride ends.
+        RallyCoordinator.shared.stop()
+        lifecycle.beginReturnHome()
+        returnHomeRideId = rideId
+        Task { try? await SupabaseManager.shared.transitionRideLifecycle(rideId: rideId, phase: .returnHome) }
         if let me = app.backendUserId {
             await live.sendEvent(RideWireEvent(kind: .rideEnded, senderId: me, senderName: app.displayName))
         }
@@ -179,6 +362,9 @@ final class ActiveRideSession {
     func leave() async {
         guard let app, let rideId, phase == .active else { return }
         phase = .ending
+        RallyCoordinator.shared.stop()
+        lifecycle.beginReturnHome()
+        returnHomeRideId = rideId
         if let me = app.backendUserId {
             await live.sendEvent(RideWireEvent(kind: .riderLeft, senderId: me, senderName: app.displayName))
         }
@@ -189,13 +375,17 @@ final class ActiveRideSession {
     func stopLocal() async {
         watcher?.cancel(); watcher = nil
         heartbeat?.cancel(); heartbeat = nil
+        meetupDelayTask?.cancel(); meetupDelayTask = nil
         cardTask?.cancel(); cardTask = nil
         pathMonitor?.cancel(); pathMonitor = nil
         RallyCoordinator.shared.stop()
-        location.endRideTracking()
-        await live.stopSharing()
+        isMeetupActive = false
+        if !isReturnHomeTracking {
+            location.endRideTracking()
+            await live.stopSharing()
+            rideId = nil
+        }
         phase = .idle
-        rideId = nil
         startedAt = nil
         currentCard = nil
         sharedStops = []
@@ -203,10 +393,231 @@ final class ActiveRideSession {
         isOrganiser = false
     }
 
+    // MARK: Phase C — Return Home (optional, independent, never activates RallyCoordinator)
+
+    /// Prepares optional return-home tracking after the official ride ends.
+    func prepareReturnHome(rideId: UUID) {
+        returnHomeRideId = rideId
+        if lifecycle.snapshot?.rideId == rideId, lifecycle.phase == .active {
+            lifecycle.beginReturnHome()
+        }
+    }
+
+    /// Starts optional return-home tracking for the signed-in rider only.
+    /// Private destination coordinates stay on this device and are never broadcast or stored in shared tables.
+    func startReturnHome(
+        rideId: UUID,
+        destinationName: String,
+        coordinate: CLLocationCoordinate2D,
+        kind: ReturnDestinationKind,
+        locationSharingEnabled: Bool,
+        app: AppState
+    ) async {
+        guard let me = await app.resolvedUserId() else { return }
+        self.app = app
+        self.returnHomeRideId = rideId
+        self.rideId = rideId
+        isReturnHomeTracking = true
+        returnArrivalSuggested = false
+        returnSuggestionNotified = false
+
+        // Guarantee separation monitoring is stopped during return-home travel.
+        RallyCoordinator.shared.stop()
+        if lifecycle.snapshot?.rideId != rideId || lifecycle.phase == .active {
+            lifecycle.ensureActive(rideId: rideId)
+        }
+        if lifecycle.phase == .active {
+            lifecycle.beginReturnHome()
+        }
+
+        let journey = ReturnJourney(
+            rideId: rideId,
+            riderId: me,
+            destinationName: destinationName,
+            destinationLatitude: coordinate.latitude,
+            destinationLongitude: coordinate.longitude,
+            destinationKind: kind,
+            locationSharingEnabled: locationSharingEnabled
+        )
+        returnManager.start(journey)
+        returnManager.recordRemoteStatus(.returning, rideId: rideId, riderId: me)
+
+        // Single location service, routing updates exclusively to HomeArrivalTracker / ReturnJourneyManager.
+        location.beginRideTracking()
+        location.onRideLocation = { [weak self] loc in self?.handle(loc) }
+
+        // Reuse the single Realtime channel; suppress position broadcasts when sharing is disabled.
+        live.onEvent = { [weak self] e in self?.receive(e) }
+        live.setLocationBroadcastEnabled(locationSharingEnabled)
+        if locationSharingEnabled {
+            let isPrivate = await Self.privateChannelsEnabled()
+            await live.startSharing(rideId: rideId, userId: me, displayName: app.displayName, isPrivate: isPrivate, broadcastLocation: true)
+            await live.sendEvent(RideWireEvent(
+                kind: .returnHomeStarted,
+                senderId: me,
+                senderName: app.displayName,
+                participantStatus: .returning
+            ))
+        }
+        Task {
+            try? await SupabaseManager.shared.upsertParticipantRideStatus(
+                rideId: rideId,
+                status: .returning,
+                locationSharingEnabled: locationSharingEnabled
+            )
+        }
+    }
+
+    /// Toggles return-home location sharing immediately. Disabling stops position broadcasts at once.
+    func setReturnLocationSharing(_ enabled: Bool) async {
+        guard let app, let me = app.backendUserId, let rideId = returnHomeRideId else { return }
+        returnManager.setLocationSharing(enabled, riderId: me)
+        live.setLocationBroadcastEnabled(enabled)
+        if enabled, !live.isSharing {
+            let isPrivate = await Self.privateChannelsEnabled()
+            await live.startSharing(rideId: rideId, userId: me, displayName: app.displayName, isPrivate: isPrivate, broadcastLocation: true)
+        }
+        Task {
+            try? await SupabaseManager.shared.upsertParticipantRideStatus(
+                rideId: rideId,
+                status: .returning,
+                locationSharingEnabled: enabled
+            )
+        }
+    }
+
+    /// Explicit rider confirmation: "I've reached home". GPS proximity never calls this automatically.
+    @discardableResult
+    func confirmReachedHome() async -> ReturnJourney? {
+        guard let me = app?.backendUserId ?? returnManager.journeys.keys.first else { return nil }
+        guard let completedJourney = returnManager.confirmReachedHome(riderId: me) else { return nil }
+        let targetRideId = completedJourney.rideId
+        returnArrivalSuggested = false
+        isReturnHomeTracking = false
+
+        if live.isSharing, let app, let uid = app.backendUserId {
+            await live.sendEvent(RideWireEvent(
+                kind: .returnHomeReached,
+                senderId: uid,
+                senderName: app.displayName,
+                participantStatus: .reachedHome
+            ))
+        }
+        Task {
+            try? await SupabaseManager.shared.upsertParticipantRideStatus(
+                rideId: targetRideId,
+                status: .reachedHome,
+                locationSharingEnabled: false
+            )
+        }
+        if phase == .idle {
+            location.endRideTracking()
+            await live.stopSharing()
+            rideId = nil
+        }
+        lifecycle.complete()
+        if isOrganiser {
+            Task { try? await SupabaseManager.shared.transitionRideLifecycle(rideId: targetRideId, phase: .completed) }
+        }
+        return completedJourney
+    }
+
+    /// Closes return-home tracking without waiting for anyone else. Cleans up all resources.
+    func dismissReturnHome() async {
+        let targetRideId = returnHomeRideId
+        isReturnHomeTracking = false
+        returnArrivalSuggested = false
+        returnSuggestionNotified = false
+        returnHomeRideId = nil
+        if let targetRideId {
+            returnManager.clear(rideId: targetRideId)
+        }
+        if phase == .idle {
+            location.endRideTracking()
+            await live.stopSharing()
+            rideId = nil
+        }
+        lifecycle.complete()
+    }
+
+    /// Restores meetup / return-home state on app relaunch without triggering duplicate sessions.
+    func restoreLifecycleStateIfNeeded(app: AppState) {
+        self.app = app
+        if let me = app.backendUserId,
+           let journey = returnManager.journey(for: me),
+           !journey.isConfirmedReached {
+            returnHomeRideId = journey.rideId
+            isReturnHomeTracking = true
+            returnArrivalSuggested = returnManager.arrivalSuggestions.contains(me)
+            RallyCoordinator.shared.stop()
+            location.beginRideTracking()
+            location.onRideLocation = { [weak self] loc in self?.handle(loc) }
+            live.setLocationBroadcastEnabled(journey.locationSharingEnabled)
+        } else if let snap = lifecycle.snapshot, snap.phase == .returnHome {
+            returnHomeRideId = snap.rideId
+            RallyCoordinator.shared.stop()
+        } else if let snap = lifecycle.snapshot, snap.phase == .meetup,
+                  app.rides.contains(where: { $0.id == snap.rideId }) {
+            rideId = snap.rideId
+            isMeetupActive = true
+            RallyCoordinator.shared.stop()
+        }
+    }
+
+    /// Full cleanup for sign-out.
+    func resetAllLifecycleState() async {
+        await stopLocal()
+        isReturnHomeTracking = false
+        isMeetupActive = false
+        returnHomeRideId = nil
+        returnArrivalSuggested = false
+        returnSuggestionNotified = false
+        location.endRideTracking()
+        await live.stopSharing()
+        rideId = nil
+        meetupManager.reset()
+        returnManager.reset(keepSavedDestinations: false)
+        lifecycle.clear()
+    }
+
     // MARK: Location
 
     private func handle(_ loc: CLLocation) {
-        guard phase == .active, let app, let me = app.backendUserId else { return }
+        guard let app, let me = app.backendUserId else { return }
+
+        // Phase C: Return Home — GPS proximity only suggests arrival; never declares rider safe.
+        if isReturnHomeTracking, let journey = returnManager.journey(for: me), !journey.isConfirmedReached {
+            if journey.locationSharingEnabled {
+                live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
+            }
+            let near = returnManager.updateLocation(riderId: me, location: loc)
+            returnArrivalSuggested = near
+            if near, !returnSuggestionNotified {
+                returnSuggestionNotified = true
+                Task {
+                    await NotificationService.shared.post(
+                        .returnHomeSuggestion(destinationName: journey.destinationName),
+                        id: "return_home_suggestion_\(journey.rideId.uuidString)"
+                    )
+                }
+            }
+            return
+        }
+
+        // Phase A: Meetup — GPS accuracy + dwell period marks `.arrived` (never `.ready`).
+        if isMeetupActive, phase == .idle {
+            live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
+            if meetupManager.updateLocation(riderId: me, location: loc, now: Date()) {
+                broadcastMyMeetupStatus(eventKind: .meetupArrived)
+                if let rideId {
+                    Task { try? await SupabaseManager.shared.upsertParticipantRideStatus(rideId: rideId, status: .arrived, locationSharingEnabled: true) }
+                }
+            }
+            return
+        }
+
+        // Phase B: Active group ride
+        guard phase == .active else { return }
         live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
         if !announcedArrival, let destination, loc.horizontalAccuracy >= 0, loc.horizontalAccuracy < 80,
            loc.distance(from: destination) < 60 {
@@ -270,6 +681,61 @@ final class ActiveRideSession {
     // MARK: Events from others
 
     private func receive(_ e: RideWireEvent) {
+        // Lifecycle status events are processed during meetup / active / return-home.
+        switch e.kind {
+        case .meetupArrived:
+            meetupManager.setStatus(.arrived, for: e.senderId, at: Date(timeIntervalSince1970: e.at))
+            if isOrganiser, meetupManager.consumeArrivalNotification(for: e.senderId) {
+                let meetupName = meetupManager.meetup?.name ?? "the meeting point"
+                Task {
+                    await NotificationService.shared.post(
+                        .meetupArrived(name: e.senderName, meetupName: meetupName),
+                        id: "meetup_arrived_\(e.senderId.uuidString)"
+                    )
+                }
+            }
+            return
+        case .meetupStatus:
+            if let st = e.participantStatus {
+                meetupManager.setStatus(st, for: e.senderId, at: Date(timeIntervalSince1970: e.at))
+                if st == .arrived, isOrganiser, meetupManager.consumeArrivalNotification(for: e.senderId) {
+                    let meetupName = meetupManager.meetup?.name ?? "the meeting point"
+                    Task {
+                        await NotificationService.shared.post(
+                            .meetupArrived(name: e.senderName, meetupName: meetupName),
+                            id: "meetup_arrived_\(e.senderId.uuidString)"
+                        )
+                    }
+                }
+            }
+            return
+        case .returnHomeStarted:
+            if let targetRideId = returnHomeRideId ?? rideId {
+                returnManager.recordRemoteStatus(.returning, rideId: targetRideId, riderId: e.senderId, at: Date(timeIntervalSince1970: e.at))
+            }
+            return
+        case .returnHomeStatus:
+            if let st = e.participantStatus, let targetRideId = returnHomeRideId ?? rideId {
+                returnManager.recordRemoteStatus(st, rideId: targetRideId, riderId: e.senderId, at: Date(timeIntervalSince1970: e.at))
+            }
+            return
+        case .returnHomeReached:
+            if let targetRideId = returnHomeRideId ?? rideId {
+                returnManager.recordRemoteStatus(.reachedHome, rideId: targetRideId, riderId: e.senderId, at: Date(timeIntervalSince1970: e.at))
+                Task {
+                    await NotificationService.shared.post(
+                        .returnHomeReached(name: e.senderName),
+                        id: "return_reached_\(targetRideId.uuidString)_\(e.senderId.uuidString)"
+                    )
+                }
+            }
+            return
+        case .unknown:
+            return
+        default:
+            break
+        }
+
         guard phase == .active else { return }
         switch e.kind {
         case .stopAdded:
@@ -307,6 +773,8 @@ final class ActiveRideSession {
                               title: "\(e.senderName) set group alerts to \(p.label)",
                               detail: "Applied on this phone too.", action: .openRiders), notify: nil)
             #endif
+            break
+        case .meetupStatus, .meetupArrived, .returnHomeStarted, .returnHomeStatus, .returnHomeReached, .unknown:
             break
         }
     }
@@ -438,11 +906,18 @@ final class ActiveRideSession {
 
     /// Called when the app comes back to the foreground or the network returns.
     func resync() async {
-        guard phase == .active else { return }
-        await live.resync()
-        await checkServerCompletion()
-        if let app, let me = app.backendUserId, let loc = location.currentLocation {
-            live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
+        if phase == .active {
+            await live.resync()
+            await checkServerCompletion()
+            if let app, let me = app.backendUserId, let loc = location.currentLocation {
+                live.sendLocationUpdate(loc: loc, heading: location.currentHeading, userId: me, displayName: app.displayName)
+            }
+        } else if isMeetupActive, let rideId {
+            await live.resync()
+            await syncMeetupStatusesFromServer(rideId: rideId)
+        } else if isReturnHomeTracking, let me = app?.backendUserId,
+                  let journey = returnManager.journey(for: me), journey.locationSharingEnabled {
+            await live.resync()
         }
     }
 
@@ -464,6 +939,9 @@ final class ActiveRideSession {
         guard phase == .active, let app, let rideId else { return }
         let title = app.rides.first { $0.id == rideId }?.title ?? "The ride"
         phase = .ending
+        RallyCoordinator.shared.stop()
+        lifecycle.beginReturnHome()
+        returnHomeRideId = rideId
         await NotificationService.shared.post(.rideEnded(by: name ?? "The organiser", title: title), id: "ride_session_ended")
         await app.completeRide(id: rideId, isGroupClosure: false)
     }

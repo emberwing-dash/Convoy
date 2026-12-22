@@ -819,6 +819,127 @@ final class SupabaseManager {
         }
     }
 
+    // MARK: - Ride Lifecycle & Participant Statuses (durable state only; no raw GPS / private home coords)
+
+    struct RideParticipantStatusRow: Codable, Sendable {
+        let ride_id: UUID
+        let user_id: UUID
+        let status: String
+        let location_sharing_enabled: Bool?
+        let arrived_at: String?
+        let ready_at: String?
+        let returning_started_at: String?
+        let reached_home_at: String?
+        let updated_at: String?
+    }
+
+    struct RideLifecycleRow: Decodable, Sendable {
+        let id: UUID
+        let lifecycle_phase: String?
+        let meetup_name: String?
+        let meetup_lat: Double?
+        let meetup_lon: Double?
+        let meetup_radius_m: Double?
+        let meetup_dwell_s: Double?
+        let official_started_at: String?
+        let return_started_at: String?
+        let lifecycle_completed_at: String?
+    }
+
+    /// Organiser-only lifecycle transition. Fails softly when the migration isn't applied yet.
+    func transitionRideLifecycle(
+        rideId: UUID,
+        phase: RideLifecyclePhase,
+        meetup: MeetupLocation? = nil
+    ) async throws {
+        nonisolated struct P: Encodable, Sendable {
+            let p_ride_id: UUID
+            let p_phase: String
+            let p_meetup_name: String?
+            let p_meetup_lat: Double?
+            let p_meetup_lon: Double?
+            let p_meetup_radius_m: Double?
+            let p_meetup_dwell_s: Double?
+        }
+        try await client.rpc(
+            "transition_ride_lifecycle",
+            params: P(
+                p_ride_id: rideId,
+                p_phase: phase.rawValue,
+                p_meetup_name: meetup?.name,
+                p_meetup_lat: meetup?.latitude,
+                p_meetup_lon: meetup?.longitude,
+                p_meetup_radius_m: meetup?.arrivalRadiusMeters,
+                p_meetup_dwell_s: meetup?.arrivalDwellSeconds
+            )
+        ).execute()
+    }
+
+    /// Persists the signed-in rider's own durable status. Private destination coordinates are never sent.
+    func upsertParticipantRideStatus(
+        rideId: UUID,
+        status: ParticipantRideStatus,
+        locationSharingEnabled: Bool = false
+    ) async throws {
+        nonisolated struct P: Encodable, Sendable {
+            let p_ride_id: UUID
+            let p_status: String
+            let p_location_sharing_enabled: Bool
+        }
+        try await client.rpc(
+            "upsert_participant_ride_status",
+            params: P(
+                p_ride_id: rideId,
+                p_status: status.rawValue,
+                p_location_sharing_enabled: locationSharingEnabled
+            )
+        ).execute()
+    }
+
+    /// Fetches durable participant statuses for a ride (RLS limits access to accepted members/organiser).
+    func fetchParticipantRideStatuses(rideId: UUID) async throws -> [RideParticipantStatusRow] {
+        try await client.from("ride_participant_statuses")
+            .select()
+            .eq("ride_id", value: rideId)
+            .execute()
+            .value
+    }
+
+    /// Fetches the persisted lifecycle snapshot and optional meetup location from `rides`.
+    func fetchRideLifecycle(rideId: UUID) async throws -> (snapshot: RideLifecycleSnapshot, meetup: MeetupLocation?)? {
+        let rows: [RideLifecycleRow] = try await client.from("rides")
+            .select("id,lifecycle_phase,meetup_name,meetup_lat,meetup_lon,meetup_radius_m,meetup_dwell_s,official_started_at,return_started_at,lifecycle_completed_at")
+            .eq("id", value: rideId)
+            .limit(1)
+            .execute()
+            .value
+        guard let row = rows.first else { return nil }
+        let iso = ISO8601DateFormatter()
+        let phase = row.lifecycle_phase.flatMap(RideLifecyclePhase.init(rawValue:)) ?? .meetup
+        let snap = RideLifecycleSnapshot(
+            rideId: row.id,
+            phase: phase,
+            meetupStartedAt: nil,
+            officialRideStartedAt: row.official_started_at.flatMap { iso.date(from: $0) },
+            returnHomeStartedAt: row.return_started_at.flatMap { iso.date(from: $0) },
+            completedAt: row.lifecycle_completed_at.flatMap { iso.date(from: $0) }
+        )
+        let meetup: MeetupLocation?
+        if let lat = row.meetup_lat, let lon = row.meetup_lon, lat != 0 || lon != 0 {
+            meetup = MeetupLocation(
+                id: row.id,
+                name: row.meetup_name ?? "Meeting Point",
+                latitude: lat,
+                longitude: lon,
+                arrivalRadiusMeters: row.meetup_radius_m ?? 120,
+                arrivalDwellSeconds: row.meetup_dwell_s ?? 12
+            )
+        } else {
+            meetup = nil
+        }
+        return (snap, meetup)
+    }
+
     enum RideJoinStatus { case alreadyMember, requestSent }
 
     func fetchRideByCode(_ code: String, userId: UUID) async throws -> (Ride, RideMembershipStatus) {

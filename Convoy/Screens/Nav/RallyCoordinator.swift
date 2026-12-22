@@ -372,6 +372,12 @@ final class RallyCoordinator {
     // MARK: Lifecycle
 
     func start(app: AppState, rideId: UUID) {
+        // Separation monitoring runs ONLY during the active group ride — never during meetup,
+        // return-home travel, or after completion.
+        if let snap = RideLifecycleManager.shared.snapshot, snap.rideId == rideId, snap.phase != .active {
+            stop()
+            return
+        }
         if self.rideId == rideId, tickTask != nil { return }
         stop()
         self.app = app
@@ -421,6 +427,11 @@ final class RallyCoordinator {
 
     private func tick() {
         guard let app, let rideId else { return }
+        // Extra safety check: stop immediately if lifecycle left `.active` (e.g. return-home started).
+        if let snap = RideLifecycleManager.shared.snapshot, snap.rideId == rideId, snap.phase != .active {
+            stop()
+            return
+        }
         if route.isEmpty || organiserId == nil { loadRoute() }
         guard let myId = app.backendUserId else { return }
         let p = profile

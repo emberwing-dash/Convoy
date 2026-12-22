@@ -971,7 +971,7 @@ final class AppState {
     }
 
     func signOut() async {
-        await ActiveRideSession.shared.stopLocal()
+        await ActiveRideSession.shared.resetAllLifecycleState()
         activeRideID = nil
         UserDefaults.standard.removeObject(forKey: "activeRideID")
         await PushNotificationManager.shared.unregisterCurrentDevice()
@@ -1414,6 +1414,7 @@ final class AppState {
 
     /// After a relaunch (app was closed mid-ride): resume the ride session so sharing continues.
     func resumeActiveRideIfNeeded() async {
+        ActiveRideSession.shared.restoreLifecycleStateIfNeeded(app: self)
         guard let id = activeRideID, !ActiveRideSession.shared.isActive else { return }
         if !rides.contains(where: { $0.id == id }) { await refreshRides(force: true) }
         guard rides.contains(where: { $0.id == id }) else { return }
@@ -1519,6 +1520,7 @@ final class AppState {
             lastRideLog = RideRecorder.shared.log(forRide: id)
         }
         activeRideMedia.removeAll()
+        ActiveRideSession.shared.prepareReturnHome(rideId: id)
         endActiveRide(id: id)
         StorageService.shared.markRideCompleted(id: id)
         completedRides = StorageService.shared.loadCompletedRides()

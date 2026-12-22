@@ -26,6 +26,22 @@ struct RideWireEvent: Codable, Hashable, Sendable {
         case stopAdded, stopRemoved, stopsSync, riderArrived, riderLeft, rideEnded
         /// Debug builds: the group-alert distance (test/road) chosen on one phone, applied to all.
         case alertProfile
+        /// Meetup phase events (version-compatible additions).
+        case meetupStatus, meetupArrived
+        /// Return-home phase events. Never carry private destination coordinates or addresses.
+        case returnHomeStarted, returnHomeStatus, returnHomeReached
+        /// Fallback for unknown event kinds from newer app versions so decoding never crashes.
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+            self = Kind(rawValue: raw) ?? .unknown
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            try c.encode(rawValue)
+        }
     }
     var kind: Kind
     var id: UUID = UUID()
@@ -35,7 +51,53 @@ struct RideWireEvent: Codable, Hashable, Sendable {
     var stops: [SharedStop]? = nil
     /// Extra value for some kinds (e.g. "testing" / "road" for alertProfile).
     var value: String? = nil
+    /// Optional participant status for meetup/return-home events.
+    var participantStatus: ParticipantRideStatus? = nil
+    /// Optional schema version for forward compatibility (v1 = legacy, v2 = lifecycle events).
+    var schemaVersion: Int? = nil
     var at: TimeInterval = Date().timeIntervalSince1970
+
+    init(
+        kind: Kind,
+        id: UUID = UUID(),
+        senderId: UUID,
+        senderName: String,
+        stop: SharedStop? = nil,
+        stops: [SharedStop]? = nil,
+        value: String? = nil,
+        participantStatus: ParticipantRideStatus? = nil,
+        schemaVersion: Int? = 2,
+        at: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.kind = kind
+        self.id = id
+        self.senderId = senderId
+        self.senderName = senderName
+        self.stop = stop
+        self.stops = stops
+        self.value = value
+        self.participantStatus = participantStatus
+        self.schemaVersion = schemaVersion
+        self.at = at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .unknown
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        senderId = try c.decode(UUID.self, forKey: .senderId)
+        senderName = (try? c.decodeIfPresent(String.self, forKey: .senderName)) ?? "Rider"
+        stop = try? c.decodeIfPresent(SharedStop.self, forKey: .stop)
+        stops = try? c.decodeIfPresent([SharedStop].self, forKey: .stops)
+        value = try? c.decodeIfPresent(String.self, forKey: .value)
+        if let rawStatus = try? c.decodeIfPresent(String.self, forKey: .participantStatus) {
+            participantStatus = ParticipantRideStatus(rawValue: rawStatus) ?? .unknown
+        } else {
+            participantStatus = nil
+        }
+        schemaVersion = try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)
+        at = (try? c.decodeIfPresent(TimeInterval.self, forKey: .at)) ?? Date().timeIntervalSince1970
+    }
 }
 
 /// One card in the ride feed.

@@ -108,6 +108,9 @@ final class RideLiveLocationManager {
     @ObservationIgnored private var userId: UUID?
     @ObservationIgnored private var displayName = ""
     @ObservationIgnored private var isPrivate = false
+    /// When false (e.g. rider opted out of sharing during return-home), position broadcasts are suppressed
+    /// while durable status events on the same ride channel can still be received/sent.
+    private(set) var isLocationBroadcastAllowed = true
     @ObservationIgnored private var lastSent: (loc: CLLocation, at: Date)?
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
@@ -145,17 +148,25 @@ final class RideLiveLocationManager {
 
     // MARK: Lifecycle
 
-    func startSharing(rideId: UUID, userId: UUID, displayName: String, isPrivate: Bool = false) async {
+    func startSharing(rideId: UUID, userId: UUID, displayName: String, isPrivate: Bool = false, broadcastLocation: Bool = true) async {
+        self.isLocationBroadcastAllowed = broadcastLocation
         if currentRideId == rideId, isSharing, channel != nil { return }
         if currentRideId != nil { await stopSharing() }
         currentRideId = rideId
         self.userId = userId
         self.displayName = displayName
         self.isPrivate = isPrivate
+        self.isLocationBroadcastAllowed = broadcastLocation
         isSharing = true
         reconnectAttempt = 0
         startClock()
         await connect()
+    }
+
+    /// Toggles position broadcasting on the existing channel without creating duplicate subscriptions.
+    func setLocationBroadcastEnabled(_ enabled: Bool) {
+        isLocationBroadcastAllowed = enabled
+        if !enabled { lastSent = nil }
     }
 
     func stopSharing() async {
@@ -174,6 +185,7 @@ final class RideLiveLocationManager {
         lastHeard.removeAll()
         allowedSenders = []
         lastSent = nil
+        isLocationBroadcastAllowed = true
         outbox = []
         seenEvents = []
         connection = .idle
@@ -248,7 +260,10 @@ final class RideLiveLocationManager {
             Task { [weak self] in
                 for await json in events {
                     guard let self, !Task.isCancelled else { return }
-                    if let e = Self.decode(RideWireEvent.self, from: json), e.senderId != userId, self.accepts(e.senderId),
+                    if let e = Self.decode(RideWireEvent.self, from: json),
+                       e.kind != .unknown,
+                       e.senderId != userId,
+                       self.accepts(e.senderId),
                        self.seenEvents.insert(e.id).inserted {
                         self.lastHeard[e.senderId] = Date()
                         self.onEvent?(e)
@@ -385,7 +400,7 @@ final class RideLiveLocationManager {
 
     /// Sends this rider's position: every ~2 s while moving (≥ 5 m), a 4 s heartbeat when still.
     func sendLocationUpdate(loc: CLLocation, heading: CLHeading?, userId: UUID, displayName: String) {
-        guard isSharing, let ch = channel, ch.status == .subscribed else { return }
+        guard isSharing, isLocationBroadcastAllowed, let ch = channel, ch.status == .subscribed else { return }
         let now = Date()
         if let last = lastSent {
             let elapsed = now.timeIntervalSince(last.at)

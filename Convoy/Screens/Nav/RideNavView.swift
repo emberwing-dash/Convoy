@@ -111,6 +111,9 @@ struct RideNavView: View {
 
                 // Honest sharing status (and, in Debug builds, the pack-alert test profile).
                 HStack(spacing: 8) {
+                    if let lifecyclePhase = session.lifecyclePhase, currentRide != nil {
+                        RideLifecycleBadge(phase: lifecyclePhase)
+                    }
                     if currentRide != nil { TrackingStatusChip(status: session.trackingStatus) }
                     if isApproximateRoute {
                         Label("Approximate route · no turn-by-turn", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
@@ -126,8 +129,9 @@ struct RideNavView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
 
-                // MARK: - Rally warning banner
-                if let banner = rally.activeBanner, phase == .riding {
+                // MARK: - Rally warning banner (ONLY during active group ride)
+                if let banner = rally.activeBanner, phase == .riding,
+                   (session.lifecyclePhase == nil || session.lifecyclePhase == .active) {
                     RallyBannerView(warning: banner) { rally.dismissBanner() }
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
@@ -230,9 +234,13 @@ struct RideNavView: View {
             session.isNavVisible = true
             session.markFeedSeen()
             if let r = currentRide {
-                // Starts (or rejoins) the ride session: GPS, sharing and pack alerts keep running
-                // after this screen closes — only ending/leaving the ride stops them.
-                app.startRide(id: r.id)
+                // Returning from another screen never restarts an active session.
+                // Never start the official session if this ride is in meetup/return-home/completed.
+                let lp = RideLifecycleManager.shared.snapshot
+                let blockedByLifecycle = lp?.rideId == r.id && (lp?.phase == .returnHome || lp?.phase == .completed)
+                if !(session.isActive && session.rideId == r.id), !blockedByLifecycle {
+                    app.startRide(id: r.id)
+                }
             } else {
                 locationService.startNavigationTracking()
             }

@@ -112,6 +112,8 @@ struct Ride: Identifiable, Hashable {
     var isCompleted: Bool = false
     /// Destination cover photo (set by the admin; see RideCoverService).
     var cover: RideCover? = nil
+    /// Optional explicit meeting point override. Falls back to `plan.from` + `plan.startCoord`.
+    var meetupLocation: MeetupLocation? = nil
 
     static func generateUniqueCode() -> String {
         // 32 unambiguous characters (no 0/O or 1/I confusion)
@@ -134,7 +136,8 @@ struct Ride: Identifiable, Hashable {
          distance: String, duration: String, displayDate: String, displayTime: String,
          organiser: String = "you", organiserId: UUID? = nil, rsvp: RSVP = .organizing, whenTag: String? = nil,
          lockText: String = "Start ride", ridersGoing: Int? = nil, listMeta: String = "",
-         code: String? = nil, media: [RideMediaItem] = [], isCompleted: Bool = false) {
+         code: String? = nil, media: [RideMediaItem] = [], isCompleted: Bool = false,
+         meetupLocation: MeetupLocation? = nil) {
         self.id = id
         self.title = title
         self.place = place
@@ -158,7 +161,10 @@ struct Ride: Identifiable, Hashable {
         self.code = trimmed.isEmpty ? Self.generateUniqueCode() : trimmed.uppercased()
         self.media = media
         self.isCompleted = isCompleted
+        self.meetupLocation = meetupLocation
     }
+
+    var resolvedMeetupLocation: MeetupLocation? { MeetupLocation.from(ride: self) }
 
     var acceptedRiders: [Rider] { riders.filter { $0.status == .accepted } }
     var invitedRiders: [Rider] { riders.filter { $0.status == .invited } }
