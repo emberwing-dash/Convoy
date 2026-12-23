@@ -133,7 +133,7 @@ struct EtaEngineTests {
     // 7. Correct Use of Selected Origin
     @Test func correctUseOfSelectedOrigin() async {
         let repo = MockDiscoverRepository()
-        let routing = MockRoutingProvider()
+        let routing = RegionalRoutingProvider()
         let places = repo.placesList
 
         let chennai = DiscoveryOrigin(name: "Chennai", coord: Coord(lat: 13.0827, lon: 80.2707))

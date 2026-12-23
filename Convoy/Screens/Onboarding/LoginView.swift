@@ -24,9 +24,9 @@ struct LoginView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Welcome back").cvText(34, .semibold, tracking: -1.2, lineHeight: 40)
-                    Text("Log in with your @handle and PIN.")
-                        .cvText(17, color: CV.muted, tracking: -0.2, lineHeight: 24)
-                        .padding(.top, 8)
+                    EllisSays(text: "Good to see you again! Log in with your @handle and PIN.",
+                              tier: .street, mascotSize: 84)
+                        .padding(.top, 12)
 
                     // @handle
                     Text("YOUR HANDLE").cvEyebrow().padding(.top, 32)

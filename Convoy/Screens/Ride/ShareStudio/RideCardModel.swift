@@ -195,7 +195,8 @@ struct RideCardData {
          rideNumber: Int, riderName: String, riderAvatar: Data?) {
         title = log.title
         let end = log.endName.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? ""
-        self.place = (place?.isEmpty == false ? place! : end).isEmpty ? log.title : (place?.isEmpty == false ? place! : end)
+        // place == "" means the ride didn't reach its destination: cards use the ride's title instead.
+        self.place = place.map { $0 } ?? end
         startName = log.startName.components(separatedBy: ",").first ?? log.startName
         endName = end
         startedAt = log.startedAt
@@ -311,6 +312,15 @@ struct RideCardData {
     func displayPath(trim: Bool) -> [Coord] {
         guard trim, path.count > 2 else { return path }
         return RouteGeometry.trim(path, meters: 500)
+    }
+}
+
+extension RideCardData {
+    /// Empty stand-in until the real input is built.
+    static var placeholder: RideCardData {
+        RideCardData(log: RideLog(id: UUID(), rideId: nil, title: "", startName: "", endName: "", startedAt: .now, endedAt: .now,
+                                  distanceM: 0, movingS: 0, maxSpeedKmh: 0, polyline: "", riderCount: 1, isHost: true),
+                     rideNumber: 0, riderName: "", riderAvatar: nil)
     }
 }
 

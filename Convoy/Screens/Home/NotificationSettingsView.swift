@@ -10,6 +10,10 @@ struct NotificationSettingsView: View {
     @State private var prefs: NotificationPrefs?
     @State private var systemStatus: UNAuthorizationStatus = .notDetermined
     @State private var saveFailed = false
+    @AppStorage(RideAlertPrefs.quietKey) private var quiet = true
+    @AppStorage(RideAlertPrefs.importantKey) private var important = true
+    @AppStorage(RideAlertPrefs.hapticsKey) private var haptics = true
+    @AppStorage(RideAlertPrefs.spokenKey) private var spoken = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -48,6 +52,16 @@ struct NotificationSettingsView: View {
                         }
                         .opacity(binding.push_enabled.wrappedValue ? 1 : 0.45)
                         .disabled(!binding.push_enabled.wrappedValue)
+
+                        section("DURING A GROUP RIDE") {
+                            row("Quiet group updates", "moon.fill", $quiet, note: "Riders arriving, leaving or catching up stay in Convoy riders")
+                            divider
+                            row("Important alerts", "exclamationmark.bubble.fill", $important, note: "Somebody drops away, a new group stop, sharing stopped")
+                            divider
+                            row("Vibration", "iphone.radiowaves.left.and.right", $haptics, note: "One short vibration with an important alert")
+                            divider
+                            row("Say alerts out loud", "speaker.wave.2.fill", $spoken, note: "Turn directions are spoken either way")
+                        }
 
                         HStack(spacing: 8) {
                             Image(systemName: "sos").font(.system(size: 12, weight: .black))

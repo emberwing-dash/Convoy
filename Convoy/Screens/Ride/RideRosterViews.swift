@@ -28,6 +28,8 @@ struct RideRosterCard: View {
     @Environment(AppState.self) private var app
     let ride: Ride
     @State private var model = RideRosterModel()
+    @State private var removing: RosterMember?
+    @State private var removeFailed = false
 
     /// Server roster when available; otherwise the riders stored with the ride on this device.
     private var members: [RosterMember] {
@@ -73,9 +75,39 @@ struct RideRosterCard: View {
         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
         .task(id: ride.riders.count) { await model.load(rideId: ride.id) }
+        .confirmationDialog("Remove \(removing?.rider.name ?? "this rider") from the ride?",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible, presenting: removing) { m in
+            Button("Remove from ride", role: .destructive) {
+                Task {
+                    if await app.removeRider(m.id, from: ride.id) { await model.load(rideId: ride.id) } else { removeFailed = true }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("They're told, their place is free again, and they can no longer see the group on the live map.")
+        }
+        .alert("Couldn't remove the rider", isPresented: $removeFailed) { Button("OK", role: .cancel) {} } message: {
+            Text(app.lastSocialError ?? "Check your connection and try again.")
+        }
     }
 
     private func row(_ m: RosterMember) -> some View {
+        HStack(spacing: 4) {
+            rowButton(m)
+            if app.isRideAdmin(ride), !m.isMe, !m.isOrganiser {
+                Menu {
+                    Button("Remove from ride", systemImage: "person.badge.minus", role: .destructive) { removing = m }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(CV.muted)
+                        .frame(width: 44, height: 36).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Options for \(m.rider.name)")
+            }
+        }
+    }
+
+    private func rowButton(_ m: RosterMember) -> some View {
         Button {
             if !m.isMe { app.push(.riderProfile(m.id)) }
         } label: {

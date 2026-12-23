@@ -57,7 +57,8 @@ struct HomeView: View {
             await refreshWeather(force: false)
         }
         .onAppear {
-            if LocationService.shared.authorizationStatus == .notDetermined {
+            // Not while the first-run tour is up: one thing at a time.
+            if LocationService.shared.authorizationStatus == .notDetermined, !AccountSession.shared.homeTourPending {
                 LocationService.shared.requestPermission()
             }
         }
@@ -107,6 +108,7 @@ struct HomeView: View {
                 RiderGreeting(name: firstName)
                 Spacer(minLength: 0)
                 SOSHeaderButton { showSOS = true }
+                    .tourAnchor(.sos)
                     .sheet(isPresented: $showSOS) {
                         SOSSheet().presentationDragIndicator(.visible).presentationCornerRadius(32)
                     }

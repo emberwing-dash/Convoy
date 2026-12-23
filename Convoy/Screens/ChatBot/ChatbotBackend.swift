@@ -20,8 +20,8 @@ enum ChatbotBackend: String, Codable {
 
     var endpoint: URL {
         switch self {
-        case .v1: return URL(string: "https://avykoruhcgwpmvmddlta.supabase.co/functions/v1/groq-proxy")!
-        case .v2: return URL(string: "https://avykoruhcgwpmvmddlta.supabase.co/functions/v1/groq-proxy-v2")!
+        case .v1: return SupabaseManager.functionURL("groq-proxy")
+        case .v2: return SupabaseManager.functionURL("groq-proxy-v2")
         }
     }
 

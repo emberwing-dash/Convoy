@@ -13,17 +13,85 @@ final class SupabaseManager {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
-        configuration.waitsForConnectivity = true
+        let backend = Self.backend(environment: ProcessInfo.processInfo.environment)
+        // Under tests with no backend, fail at once instead of waiting a minute per request.
+        let offlineTests = backend.url == Self.unreachableTestURL
+        configuration.waitsForConnectivity = !offlineTests
+        if offlineTests { configuration.timeoutIntervalForRequest = 2; configuration.timeoutIntervalForResource = 4 }
         let session = URLSession(configuration: configuration)
 
         self.client = SupabaseClient(
-            supabaseURL: URL(string: "https://avykoruhcgwpmvmddlta.supabase.co")!,
-            supabaseKey: "sb_publishable_4cTQxSHnQbUtxLE_n2Rz7A_YDCuQ5-0",
+            supabaseURL: backend.url,
+            supabaseKey: backend.key,
             options: SupabaseClientOptions(
                 auth: .init(emitLocalSessionAsInitialSession: true),
                 global: .init(session: session)
             )
         )
+    }
+
+    nonisolated static let productionURL = URL(string: "https://avykoruhcgwpmvmddlta.supabase.co")!
+    nonisolated static let productionKey = "sb_publishable_4cTQxSHnQbUtxLE_n2Rz7A_YDCuQ5-0"
+    /// Where tests go when no staging project is given: a closed local port, so every call fails fast.
+    nonisolated static let unreachableTestURL = URL(string: "http://127.0.0.1:9")!
+
+    /// The app talks to production. Under XCTest it never does: tests used to create real accounts and
+    /// rides there and sign the simulator's real session out. A test run can opt in to a staging project
+    /// with CONVOY_TEST_SUPABASE_URL / CONVOY_TEST_SUPABASE_KEY.
+    nonisolated static func backend(environment env: [String: String],
+                                    defaults: UserDefaults = .standard, isDebugBuild: Bool = isDebug) -> (url: URL, key: String) {
+        let underTest = env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+        guard underTest else { return appBackend(environment: env, defaults: defaults, isDebugBuild: isDebugBuild) }
+        if let raw = env["CONVOY_TEST_SUPABASE_URL"], let url = URL(string: raw), url.host != productionURL.host {
+            return (url, env["CONVOY_TEST_SUPABASE_KEY"] ?? "test-key")
+        }
+        return (unreachableTestURL, "test-key")
+    }
+
+    nonisolated static var isDebug: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    nonisolated static let backendURLKey = "convoy.debug.backendURL"
+    nonisolated static let backendKeyKey = "convoy.debug.backendKey"
+
+    /// Debug builds only: point the app at a staging project for device testing. Launch once from Xcode
+    /// with CONVOY_SUPABASE_URL + CONVOY_SUPABASE_KEY in the scheme's environment; the choice is
+    /// remembered, so relaunching from the home screen stays on staging (a phone that silently fell
+    /// back to production mid-test would mix accounts). CONVOY_SUPABASE_URL=production switches back.
+    /// Release builds always use production.
+    nonisolated static func appBackend(environment env: [String: String], defaults: UserDefaults,
+                                       isDebugBuild: Bool) -> (url: URL, key: String) {
+        guard isDebugBuild else { return (productionURL, productionKey) }
+        if let raw = env["CONVOY_SUPABASE_URL"] {
+            if raw == "production" {
+                defaults.removeObject(forKey: backendURLKey); defaults.removeObject(forKey: backendKeyKey)
+            } else if let url = URL(string: raw), url.scheme == "https", url.host != nil,
+                      url.host != productionURL.host, let key = env["CONVOY_SUPABASE_KEY"], !key.isEmpty {
+                defaults.set(url.absoluteString, forKey: backendURLKey); defaults.set(key, forKey: backendKeyKey)
+            }
+        }
+        if let raw = defaults.string(forKey: backendURLKey), let url = URL(string: raw),
+           let key = defaults.string(forKey: backendKeyKey) {
+            return (url, key)
+        }
+        return (productionURL, productionKey)
+    }
+
+    /// True when this Debug build talks to a non-production project (shown as a badge in the app).
+    nonisolated static var isUsingNonProductionBackend: Bool {
+        backend(environment: ProcessInfo.processInfo.environment).url.host != productionURL.host
+    }
+
+    /// An Edge Function URL on the same backend as the client (never production under XCTest).
+    nonisolated static func functionURL(_ name: String) -> URL {
+        backend(environment: ProcessInfo.processInfo.environment).url
+            .appendingPathComponent("functions/v1").appendingPathComponent(name)
     }
 
     // MARK: - Auth & Session
@@ -43,6 +111,10 @@ final class SupabaseManager {
                 }
                 // If server explicitly invalidated token / user is missing, purge local session
                 if errStr.contains("401") || errStr.contains("403") || errStr.contains("user_not_found") || errStr.contains("invalid") || errStr.contains("AuthError") {
+                    // An expired access token looks the same: refresh before giving the account up.
+                    if await refreshSessionKeepingAccount(), let user = try? await client.auth.user() { return user.id }
+                    // A real account is only dropped when the server says the user is gone.
+                    if !currentSessionIsGuest && !errStr.contains("user_not_found") { return session.user.id }
                     print("⚠️ [getOrRestoreUserId] Server rejected session, clearing local auth...")
                     _ = try? await client.auth.signOut()
                     return nil
@@ -129,12 +201,27 @@ final class SupabaseManager {
             // Only a rejected session justifies a new sign-in; anything else is reported as is.
             guard Self.isAuthError(error) else { throw error }
             print("⚠️ [ensureAuthenticatedUser] Session rejected while creating profile: \(error). Re-authenticating...")
+            // A fresh token usually fixes it (the call went out with an expired one).
+            if await refreshSessionKeepingAccount() {
+                _ = try await claimProfile(displayName: displayName, username: handle, avatarData: avatar)
+                return validId
+            }
+            // Never swap a real (Apple / phone / handle) account for a new guest behind the rider's back.
+            guard currentSessionIsGuest else { throw error }
             _ = try? await client.auth.signOut()
             let freshId = try await signInAnonymously()
             _ = try await claimProfile(displayName: displayName, username: handle, avatarData: avatar)
             return freshId
         }
         return validId
+    }
+
+    /// True when the stored session is a guest (anonymous) one, or there is none.
+    var currentSessionIsGuest: Bool { client.auth.currentUser?.isAnonymous ?? true }
+
+    /// Gets a new access token for the same account. False when the refresh token itself is refused.
+    func refreshSessionKeepingAccount() async -> Bool {
+        (try? await client.auth.refreshSession()) != nil
     }
 
     // MARK: - Handles
@@ -408,7 +495,8 @@ final class SupabaseManager {
                 // If RPC failed due to auth/profile/session expiration, refresh and retry
                 if attempt < 2 && (errString.contains("P0001") || errString.contains("42501") || errString.contains("23503") || errString.contains("JWT") || errString.contains("PGRST301")) {
                     print("⚠️ Crew creation auth/profile issue detected (\(error)), refreshing session and retrying...")
-                    _ = try? await client.auth.signOut()
+                    // Refresh, never sign out: signing out here used to replace a real account with a new guest.
+                    _ = await refreshSessionKeepingAccount()
                     authenticatedId = try await ensureAuthenticatedUser(displayName: displayName, handle: handle)
                     continue
                 }
@@ -466,18 +554,6 @@ final class SupabaseManager {
     func markRideStarted(rideId: UUID) async throws {
         nonisolated struct P: Encodable, Sendable { let p_ride_id: UUID }
         try await client.rpc("mark_ride_started", params: P(p_ride_id: rideId)).execute()
-    }
-
-    /// Sends an SOS to everyone on the ride (critical push). Returns true when the ride was alerted.
-    @discardableResult
-    func raiseSOS(rideId: UUID?, lat: Double?, lon: Double?, accuracy: Double?) async throws -> Bool {
-        nonisolated struct P: Encodable, Sendable {
-            let p_ride_id: UUID?; let p_lat: Double?; let p_lon: Double?; let p_accuracy: Double?
-        }
-        nonisolated struct R: Decodable, Sendable { let notified: Bool? }
-        let r: R = try await client.rpc("raise_sos", params: P(p_ride_id: rideId, p_lat: lat, p_lon: lon, p_accuracy: accuracy))
-            .execute().value
-        return r.notified ?? false
     }
 
     func inviteToCrew(crewId: UUID, receiverUsername: String, invitedBy: UUID) async throws {
@@ -653,6 +729,10 @@ final class SupabaseManager {
         )
         do {
             _ = try await client.rpc("create_ride_atomic", params: params).execute()
+        } catch where !Self.isMissingFunction(error) {
+            // The server may have saved it and only the reply was lost (timeout, app backgrounded):
+            // that ride is ours, so it is a success, not a reason to insert a second copy.
+            guard try await rideExists(ride.id, organiser: userId) else { throw error }
         } catch {
             let payload = RideInsert(
                 id: ride.id, title: ride.title, place: ride.place, subtitle: ride.subtitle,
@@ -678,18 +758,18 @@ final class SupabaseManager {
         var successfulInvites: [UUID] = []
         var failedInvites: [UUID] = []
 
-        // Persist invited participants relationships
-        for invite in invites {
-            let inviteeId = invite.userId
-            guard inviteeId != userId else { continue }
-            let inviteMember = RideMemberInsert(ride_id: ride.id, user_id: inviteeId, role: "rider", status: "invited",
-                                                source: invite.source, crew_id: invite.crewId)
+        // Crew invites carry their crew; friends go in one call. Each group is one server transaction.
+        let others = invites.filter { $0.userId != userId }
+        let groups = Dictionary(grouping: others) { "\($0.source)|\($0.crewId?.uuidString ?? "")" }
+        for (_, group) in groups {
+            let ids = group.map(\.userId)
             do {
-                try await client.from("ride_members").insert(inviteMember).execute()
-                successfulInvites.append(inviteeId)
+                let r = try await inviteRiders(rideId: ride.id, userIds: ids, source: group[0].source, crewId: group[0].crewId)
+                successfulInvites += r.invited + r.already + r.accepted
+                failedInvites += r.failed
             } catch {
-                print("[createRide] Partial invite failure for \(inviteeId): \(error)")
-                failedInvites.append(inviteeId)
+                print("[createRide] invites failed for \(ids.count) riders: \(error)")
+                failedInvites += ids
             }
         }
 
@@ -758,9 +838,48 @@ final class SupabaseManager {
     }
 
     func inviteRiderToRide(rideId: UUID, userId: UUID, source: String = "friend", crewId: UUID? = nil) async throws {
-        let insert = RideMemberInsert(ride_id: rideId, user_id: userId, role: "rider", status: "invited",
-                                      source: source, crew_id: crewId)
-        try await client.from("ride_members").insert(insert).execute()
+        let r = try await inviteRiders(rideId: rideId, userIds: [userId], source: source, crewId: crewId)
+        if r.failed.contains(userId) {
+            throw NSError(domain: "Convoy", code: 422,
+                          userInfo: [NSLocalizedDescriptionKey: "Couldn't invite this rider. They may no longer be on Convoy, or the ride is full."])
+        }
+    }
+
+    struct InviteResult: Decodable, Sendable {
+        var invited: [UUID] = []; var already: [UUID] = []; var accepted: [UUID] = []; var failed: [UUID] = []
+    }
+
+    /// Organiser-only, idempotent: re-inviting is a no-op, inviting someone who asked to join accepts them.
+    func inviteRiders(rideId: UUID, userIds: [UUID], source: String = "friend", crewId: UUID? = nil) async throws -> InviteResult {
+        nonisolated struct P: Encodable, Sendable { let p_ride_id: UUID; let p_user_ids: [UUID]; let p_source: String; let p_crew_id: UUID? }
+        let src = (source == "crew" && crewId != nil) ? "crew" : "friend"
+        do {
+            return try await client.rpc("invite_riders_to_ride",
+                                        params: P(p_ride_id: rideId, p_user_ids: userIds, p_source: src, p_crew_id: src == "crew" ? crewId : nil))
+                .execute().value
+        } catch where Self.isMissingFunction(error) {
+            // Server without 20261222020000 yet: the old direct insert (allowed for the organiser by that server's policy).
+            var out = InviteResult()
+            for id in userIds {
+                let insert = RideMemberInsert(ride_id: rideId, user_id: id, role: "rider", status: "invited", source: src, crew_id: crewId)
+                do { try await client.from("ride_members").insert(insert).execute(); out.invited.append(id) }
+                catch { out.failed.append(id) }
+            }
+            return out
+        }
+    }
+
+    /// True when the ride is on the server and organised by `organiser`.
+    func rideExists(_ rideId: UUID, organiser: UUID) async throws -> Bool {
+        nonisolated struct Row: Decodable, Sendable { let organiser_id: UUID }
+        let rows: [Row] = try await client.from("rides").select("organiser_id").eq("id", value: rideId).limit(1).execute().value
+        return rows.first?.organiser_id == organiser
+    }
+
+    /// PostgREST "function not found" — the server simply doesn't have that migration yet.
+    nonisolated static func isMissingFunction(_ error: Error) -> Bool {
+        let t = String(describing: error)
+        return t.contains("PGRST202") || t.contains("Could not find the function")
     }
 
     struct RespondRideInvitationParams: Encodable, Sendable {
@@ -775,7 +894,7 @@ final class SupabaseManager {
                 params: RespondRideInvitationParams(p_ride_id: rideId, p_accept: true)
             )
             .execute()
-        } catch {
+        } catch where Self.isMissingFunction(error) {
             try await client.from("ride_members")
                 .update(["status": "accepted"])
                 .eq("ride_id", value: rideId)
@@ -791,7 +910,7 @@ final class SupabaseManager {
                 params: RespondRideInvitationParams(p_ride_id: rideId, p_accept: false)
             )
             .execute()
-        } catch {
+        } catch where Self.isMissingFunction(error) {
             try await client.from("ride_members")
                 .update(["status": "declined"])
                 .eq("ride_id", value: rideId)
@@ -811,7 +930,7 @@ final class SupabaseManager {
                 params: CompleteGroupRideParams(p_ride_id: rideId)
             )
             .execute()
-        } catch {
+        } catch where Self.isMissingFunction(error) {
             try await client.from("rides")
                 .update(["is_completed": true])
                 .eq("id", value: rideId)
@@ -819,14 +938,141 @@ final class SupabaseManager {
         }
     }
 
-    enum RideJoinStatus { case alreadyMember, requestSent }
+    // MARK: - Ride Lifecycle & Participant Statuses (durable state only; no raw GPS / private home coords)
 
-    func fetchRideByCode(_ code: String, userId: UUID) async throws -> (Ride, RideMembershipStatus) {
-        let rows: [RideRow] = try await client.from("rides")
+    struct RideParticipantStatusRow: Codable, Sendable {
+        let ride_id: UUID
+        let user_id: UUID
+        let status: String
+        let location_sharing_enabled: Bool?
+        let arrived_at: String?
+        let ready_at: String?
+        let returning_started_at: String?
+        let reached_home_at: String?
+        let updated_at: String?
+    }
+
+    struct RideLifecycleRow: Decodable, Sendable {
+        let id: UUID
+        let lifecycle_phase: String?
+        let meetup_name: String?
+        let meetup_lat: Double?
+        let meetup_lon: Double?
+        let meetup_radius_m: Double?
+        let meetup_dwell_s: Double?
+        let official_started_at: String?
+        let return_started_at: String?
+        let lifecycle_completed_at: String?
+    }
+
+    /// Organiser-only lifecycle transition. Fails softly when the migration isn't applied yet.
+    func transitionRideLifecycle(
+        rideId: UUID,
+        phase: RideLifecyclePhase,
+        meetup: MeetupLocation? = nil
+    ) async throws {
+        nonisolated struct P: Encodable, Sendable {
+            let p_ride_id: UUID
+            let p_phase: String
+            let p_meetup_name: String?
+            let p_meetup_lat: Double?
+            let p_meetup_lon: Double?
+            let p_meetup_radius_m: Double?
+            let p_meetup_dwell_s: Double?
+        }
+        try await client.rpc(
+            "transition_ride_lifecycle",
+            params: P(
+                p_ride_id: rideId,
+                p_phase: phase.rawValue,
+                p_meetup_name: meetup?.name,
+                p_meetup_lat: meetup?.latitude,
+                p_meetup_lon: meetup?.longitude,
+                p_meetup_radius_m: meetup?.arrivalRadiusMeters,
+                p_meetup_dwell_s: meetup?.arrivalDwellSeconds
+            )
+        ).execute()
+    }
+
+    /// Persists the signed-in rider's own durable status. Private destination coordinates are never sent.
+    func upsertParticipantRideStatus(
+        rideId: UUID,
+        status: ParticipantRideStatus,
+        locationSharingEnabled: Bool = false
+    ) async throws {
+        nonisolated struct P: Encodable, Sendable {
+            let p_ride_id: UUID
+            let p_status: String
+            let p_location_sharing_enabled: Bool
+        }
+        try await client.rpc(
+            "upsert_participant_ride_status",
+            params: P(
+                p_ride_id: rideId,
+                p_status: status.rawValue,
+                p_location_sharing_enabled: locationSharingEnabled
+            )
+        ).execute()
+    }
+
+    /// Fetches durable participant statuses for a ride (RLS limits access to accepted members/organiser).
+    func fetchParticipantRideStatuses(rideId: UUID) async throws -> [RideParticipantStatusRow] {
+        try await client.from("ride_participant_statuses")
             .select()
-            .eq("code", value: code.uppercased())
+            .eq("ride_id", value: rideId)
             .execute()
             .value
+    }
+
+    /// Fetches the persisted lifecycle snapshot and optional meetup location from `rides`.
+    func fetchRideLifecycle(rideId: UUID) async throws -> (snapshot: RideLifecycleSnapshot, meetup: MeetupLocation?)? {
+        let rows: [RideLifecycleRow] = try await client.from("rides")
+            .select("id,lifecycle_phase,meetup_name,meetup_lat,meetup_lon,meetup_radius_m,meetup_dwell_s,official_started_at,return_started_at,lifecycle_completed_at")
+            .eq("id", value: rideId)
+            .limit(1)
+            .execute()
+            .value
+        guard let row = rows.first else { return nil }
+        let phase = row.lifecycle_phase.flatMap(RideLifecyclePhase.init(rawValue:)) ?? .meetup
+        let snap = RideLifecycleSnapshot(
+            rideId: row.id,
+            phase: phase,
+            meetupStartedAt: nil,
+            officialRideStartedAt: ServerTimestamp.parse(row.official_started_at),
+            returnHomeStartedAt: ServerTimestamp.parse(row.return_started_at),
+            completedAt: ServerTimestamp.parse(row.lifecycle_completed_at)
+        )
+        let meetup: MeetupLocation?
+        if let lat = row.meetup_lat, let lon = row.meetup_lon, lat != 0 || lon != 0 {
+            meetup = MeetupLocation(
+                id: row.id,
+                name: row.meetup_name ?? "Meeting Point",
+                latitude: lat,
+                longitude: lon,
+                arrivalRadiusMeters: row.meetup_radius_m ?? 120,
+                arrivalDwellSeconds: row.meetup_dwell_s ?? 12
+            )
+        } else {
+            meetup = nil
+        }
+        return (snap, meetup)
+    }
+
+    enum RideJoinStatus { case alreadyMember, requestSent }
+
+    /// Looks a ride up by its join code through the server function (falls back to the table on an
+    /// older server).
+    func ridesByCode(_ code: String) async throws -> [RideRow] {
+        nonisolated struct P: Encodable, Sendable { let p_code: String }
+        do {
+            return try await client.rpc("ride_by_code", params: P(p_code: code.uppercased())).execute().value
+        } catch where Self.isMissingFunction(error) {
+            return try await client.from("rides").select().eq("code", value: code.uppercased()).execute().value
+        }
+    }
+
+    func fetchRideByCode(_ code: String, userId: UUID) async throws -> (Ride, RideMembershipStatus) {
+        let rows = try await ridesByCode(code)
 
         guard let row = rows.first else {
             throw NSError(domain: "Convoy", code: 404,
@@ -834,7 +1080,13 @@ final class SupabaseManager {
         }
 
         let members = (try? await fetchRideMembers(rideId: row.id)) ?? []
-        let ride = row.toRide(members: members)
+        var ride = row.toRide(members: members)
+        // Only riders of a trip can read who is on it, so someone looking up a code gets the
+        // organiser's name from their profile instead.
+        if members.isEmpty, let host = row.organiser_id, host != userId, host != RideRow.formerRiderID,
+           let name = (try? await fetchProfile(id: host))?.display_name, !name.isEmpty {
+            ride.organiser = name
+        }
 
         if row.organiser_id == userId {
             return (ride, .isOrganiser)
@@ -860,8 +1112,7 @@ final class SupabaseManager {
 
     /// Join-by-code (QR / deep link): returns the ride, and sends a join request unless I'm already in.
     func joinRideByCode(_ code: String, userId: UUID) async throws -> (Ride, RideJoinStatus) {
-        let rows: [RideRow] = try await client.from("rides")
-            .select().eq("code", value: code.uppercased()).execute().value
+        let rows = try await ridesByCode(code)
         guard let row = rows.first else {
             throw NSError(domain: "Convoy", code: 404,
                           userInfo: [NSLocalizedDescriptionKey: "No ride with code \(code)"])
@@ -872,7 +1123,10 @@ final class SupabaseManager {
             return (ride, .alreadyMember)
         }
         do {
-            _ = try await SocialRepository.shared.requestToJoin(rideId: row.id, note: nil, viaFeed: false)
+            // nil: I was invited, so asking accepted the invitation.
+            if try await SocialRepository.shared.requestToJoin(rideId: row.id, note: nil, viaFeed: false) == nil {
+                return (ride, .alreadyMember)
+            }
         } catch let e as SocialError where e.message.contains("already asked") {
             // A pending request already exists — that is the state we want.
         }
@@ -889,17 +1143,12 @@ final class SupabaseManager {
         guard !rideIds.isEmpty else { return [] }
         let rows: [RideRow] = try await client.from("rides")
             .select().in("id", values: rideIds).execute().value
-        var out: [Ride] = []
-        for row in rows {
-            do {
-                let members = try await fetchRideMembers(rideId: row.id)
-                out.append(row.toRide(members: members, currentUserId: userId))
-            } catch {
-                print("⚠️ [fetchUserRides] members fetch failed for \(row.id): \(error)")
-                out.append(row.toRide(members: [], currentUserId: userId))
-            }
-        }
-        return out
+        // One request for everybody on these rides, not one per ride.
+        let members: [RideMemberWithProfile] = (try? await client.from("ride_members")
+            .select("*, profiles!ride_members_user_id_fkey(*)")
+            .in("ride_id", values: rideIds).neq("status", value: "declined").execute().value) ?? []
+        let byRide = Dictionary(grouping: members, by: \.ride_id)
+        return rows.map { $0.toRide(members: byRide[$0.id] ?? [], currentUserId: userId) }
     }
 
     /// Rides the user has a pending join request on (organiser hasn't accepted yet).
@@ -1079,7 +1328,9 @@ struct RideRow: Codable, Sendable {
     let place: String?
     let subtitle: String?
     let tag: String?
-    let organiser_id: UUID
+    /// The server always sends one (formerRiderID once the organiser left); optional so a
+    /// missing value can never break decoding of a whole ride list.
+    let organiser_id: UUID?
     let code: String
     let departs: String
     let distance: String?
@@ -1235,6 +1486,10 @@ extension CrewMemberWithProfile {
 }
 
 extension RideRow {
+    /// Reserved account that holds completed group rides whose organiser deleted their Convoy
+    /// account (migration 20261221000000). Nobody can sign in as it.
+    static let formerRiderID = UUID(uuidString: "de1e7ed0-0000-4000-8000-000000000001")!
+
     func toRide(members: [RideMemberWithProfile] = [], currentUserId: UUID? = nil) -> Ride {
         let stops: [String] = {
             guard let s = stops_json, let d = s.data(using: .utf8),
@@ -1274,12 +1529,13 @@ extension RideRow {
                 crewId: m.crew_id
             )
         }
-        let date = ISO8601DateFormatter().date(from: departs) ?? Date()
+        let date = ServerTimestamp.parse(departs) ?? Date()
 
         let effectiveUserId = currentUserId ?? SupabaseManager.shared.currentUserId
         let isOrganiser = (effectiveUserId != nil && organiser_id == effectiveUserId)
         let organiserName: String = {
             if isOrganiser { return "you" }
+            guard let organiser_id, organiser_id != RideRow.formerRiderID else { return "a former rider" }
             if let m = members.first(where: { $0.user_id == organiser_id }) {
                 return m.profiles?.display_name ?? "host"
             }

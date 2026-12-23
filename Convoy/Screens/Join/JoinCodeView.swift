@@ -250,7 +250,9 @@ struct JoinCodeView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Organised by \(ride.organiser == "you" ? "you" : ride.organiser)")
                         .cvText(13, .semibold, color: CV.text, inter: true)
-                    Text("\(ride.riders.count) rider\(ride.riders.count == 1 ? "" : "s") going")
+                    // Empty means "not visible to you yet", never "nobody".
+                    Text(ride.riders.isEmpty ? "You'll see who's riding once you're in"
+                         : "\(ride.riders.count) rider\(ride.riders.count == 1 ? "" : "s") going")
                         .cvText(12, color: CV.muted, inter: true)
                 }
                 Spacer()

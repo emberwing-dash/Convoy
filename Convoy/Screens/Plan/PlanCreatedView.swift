@@ -48,6 +48,8 @@ private struct CheckShape: Shape {
 struct PlanCreatedView: View {
     @Environment(AppState.self) private var app
     @State private var progress: CGFloat = 0.62
+    /// Saving runs once. Without this, coming back to this screen would save a second, empty ride.
+    @State private var finished = false
 
     private struct Chip: Identifiable {
         let id = UUID()
@@ -134,10 +136,14 @@ struct PlanCreatedView: View {
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
         .task {
+            guard !finished else { return }
             withAnimation(.linear(duration: 2)) { progress = 1 }
             try? await Task.sleep(for: .seconds(2.2))
+            guard !finished, !Task.isCancelled else { return }
+            finished = true
             if let rideId = app.finishPlan() {
-                app.push(.rideDetails(rideId))
+                // Swap the planner screens for the ride, so Back from the ride goes home.
+                app.path = [.rideDetails(rideId)]
             } else {
                 app.popToRoot()
             }

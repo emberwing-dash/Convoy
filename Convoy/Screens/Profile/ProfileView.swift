@@ -104,7 +104,7 @@ struct ProfileView: View {
         .toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .confirmationDialog("Sign out of Convoy?", isPresented: $showSignOutConfirm, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive) { Task { await app.signOut() } }
+            Button("Sign out", role: .destructive) { Task { await AccountSession.shared.signOut { await app.signOut() } } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Your local data will be cleared from this device.")
@@ -496,6 +496,8 @@ struct ProfileView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionLabel("ACCOUNT", action: nil)
             VStack(spacing: 0) {
+                row("person.crop.circle.badge.checkmark", "Account and sign-in", tint: Hue.ember) { app.push(.account) }
+                rowDivider
                 row("bookmark.fill", "Saved routes", tint: AchievementCategory.distance.color, trailing: app.savedRoutes.isEmpty ? nil : "\(app.savedRoutes.count)") { app.push(.discoverSaved) }
                 rowDivider
                 row("bell.fill", "Notifications", tint: AchievementCategory.explorer.color, trailing: app.unreadNotificationCount > 0 ? "\(app.unreadNotificationCount)" : nil) { app.push(.notifications) }

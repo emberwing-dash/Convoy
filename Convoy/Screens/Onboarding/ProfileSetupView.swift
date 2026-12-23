@@ -67,8 +67,8 @@ struct ProfileSetupView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Who's riding?")
                             .cvText(32, .semibold, tracking: -0.96, lineHeight: 38)
-                        Text("This is how your crew spots you on the map.")
-                            .cvText(17, color: CV.muted, tracking: -0.17, lineHeight: 24)
+                        EllisSays(text: "Add a photo and a @handle. It's how your crew spots you on the map!",
+                                  tier: .rookie, mascotSize: 84)
                     }
 
                     VStack(alignment: .leading, spacing: 16) {
@@ -140,6 +140,7 @@ struct ProfileSetupView: View {
 
                     VStack(alignment: .leading, spacing: 12) {
                         TextField("Your name", text: $app.displayName)
+                            .textContentType(.name).autocorrectionDisabled()
                             .cvText(17, tracking: -0.17)
                             .padding(.horizontal, 18).frame(height: 60)
                             .glassRounded(18)

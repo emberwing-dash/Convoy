@@ -71,6 +71,7 @@ struct MainShell: View {
                 case .medicalID:          MedicalIDView()
                 case .sosHistory:         SOSHistoryView()
                 case .emergencyQR:        EmergencyQRView()
+                case .account:            AccountView()
                 case .placeholder(let t): PlaceholderScreen(title: t, canPop: true)
                 }
             }
@@ -78,21 +79,46 @@ struct MainShell: View {
         // A ride keeps running on every screen. Tabs: a live dot on the Ride tab and a "Riding now"
         // state on the Home ride card. Pushed screens: a small round button back to the ride map.
         .overlay(alignment: .bottomTrailing) {
-            if ActiveRideSession.shared.isActive, !app.path.isEmpty, app.path.last != .rideNav, app.path.last != .instantRide {
-                RideLiveMiniButton()
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 120)
-                    .transition(.scale.combined(with: .opacity))
+            ZStack(alignment: .bottomTrailing) {
+                if ActiveRideSession.shared.isActive, !app.path.isEmpty, app.path.last != .rideNav, app.path.last != .instantRide {
+                    RideLiveMiniButton()
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 120)
+                        .transition(.scale.combined(with: .opacity))
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            // Stays put behind the keyboard instead of riding up over form fields.
+            .ignoresSafeArea(.keyboard)
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: ActiveRideSession.shared.isActive)
+        .overlay(alignment: .top) { GroupRideBanners() }
+        .sheet(item: Binding(get: { ActiveRideSession.shared.isNavVisible ? nil : SOSAlertStore.shared.shown }, set: { SOSAlertStore.shared.shown = $0 })) { SOSAlertView(alert: $0) }
+        .task { await SafetyStore.shared.resumePending() }
+        // One-time spotlight tour for new riders (and on request from Account).
+        .overlay { HomeTourOverlay() }
+        // Ride alerts only matter once you ride with others: ask for notifications then, not at launch.
+        .onChange(of: app.lastCreatedRideID) { _, id in if id != nil { askForRideAlerts() } }
+        .onChange(of: app.lastJoinedRideID) { _, id in if id != nil { askForRideAlerts() } }
+        .onChange(of: app.newCrewID) { _, id in if id != nil { askForRideAlerts() } }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await ActiveRideSession.shared.resync() } }
+            if phase == .active {
+                Task { await ActiveRideSession.shared.resync() }
+                Task { await app.ridesChangedOnServer(ifOlderThan: 30) }
+                Task { await SOSAlertStore.shared.refresh(ifOlderThan: 10) }
+                Task { await SafetyStore.shared.resumePending() }
+            }
         }
     }
 }
 
 /// The three tabs. Ellis is not a tab: it floats beside the bar (EllisDockButton) and opens the chat.
+extension MainShell {
+    fileprivate func askForRideAlerts() {
+        Task { await PushNotificationManager.shared.requestAuthorizationAndRegister() }
+    }
+}
+
 private struct ConvoyTabs: View {
     @Environment(AppState.self) private var app
 
@@ -156,6 +182,7 @@ private struct DockButtons: View {
                 .padding(.trailing, 2)
                 .offset(y: compact ? 14 : 0)
             InstantRideButton(compact: compact)
+                .tourAnchor(.record)
         }
         .padding(.trailing, 6)   // even space between the tab bar, the arrow and the screen edge
         .padding(.bottom, -7)   // centre the arrow on the system tab bar, which sits into the bottom safe area

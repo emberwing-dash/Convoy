@@ -5,6 +5,7 @@ import SwiftUI
 
 struct WelcomeView: View {
     var onContinueGuest: () -> Void
+    @State private var cheerAt: Date? = .now
 
     var body: some View {
         DesignCanvas(background: ScreenBackground()) {
@@ -18,6 +19,7 @@ struct WelcomeView: View {
                 .frame(width: 393, height: 480 + 60)
                 .at(0, 340)
                 .allowsHitTesting(false)
+            ellis.at(150, 404)
             content.at(20, 549)   // sits where it did with the old two-button stack
         }
         .navigationBarBackButtonHidden()
@@ -46,6 +48,29 @@ struct WelcomeView: View {
             .offset(x: 216, y: 150)
         }
         .frame(width: 393, height: 620, alignment: .topLeading)
+    }
+
+    /// Ellis, the mascot, says hello beside the headline.
+    private var ellis: some View {
+        HStack(alignment: .top, spacing: 2) {
+            SpeechBubble(tail: .trailing, tint: Hue.ember) {
+                Text("Hi, I'm Ellis!").font(.system(size: 14, weight: .semibold)).foregroundStyle(CV.text)
+            }
+            .fixedSize()
+            .padding(.top, 26)
+            // Still between waves, so the Welcome screen isn't redrawn every frame.
+            MascotBuddy(tier: .rookie, animated: cheerAt != nil, cheerAt: cheerAt)
+                .frame(width: 104, height: 125)
+                .onTapGesture { cheerAt = .now }
+                .task(id: cheerAt) {
+                    guard cheerAt != nil else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    cheerAt = nil
+                }
+        }
+        .frame(width: 233, alignment: .trailing)
+        .accessibilityElement()
+        .accessibilityLabel("Ellis, the Convoy mascot, says hi")
     }
 
     private var wordmark: some View {

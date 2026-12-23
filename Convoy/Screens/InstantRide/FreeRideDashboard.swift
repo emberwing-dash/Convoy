@@ -59,7 +59,7 @@ struct FreeRideDashboard: View {
             CameraCapture { data in
                 takingPhoto = false
                 guard let data else { return }
-                app.activeRideMedia.append(RideMediaItem(rideId: app.activeRideID, type: .photo, photoData: data))
+                app.captureRidePhoto(data, rideId: app.activeRideID)
             }
             .ignoresSafeArea()
         }

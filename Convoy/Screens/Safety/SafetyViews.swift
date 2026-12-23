@@ -65,10 +65,23 @@ struct SOSSheet: View {
             if LocationService.shared.currentLocation == nil { LocationService.shared.startTracking() }
             await store.load(force: true)
         }
+        .onChange(of: store.sos) { old, new in
+            // iPhones never send a text by themselves. The message is ready and one tap away the moment the SOS
+            // is out, or as soon as it is clear that it can't get out.
+            let out = if case .sent(_, let n) = new, old == .sending || old.isWaiting { n >= 0 } else { false }
+            let stuck = if case .waiting(let n) = new { n == 2 } else { false }
+            if (out && !store.textOnlyContacts.isEmpty) || (stuck && !store.contacts.isEmpty) { texting = true }
+        }
         .sheet(isPresented: $texting) {
-            SMSComposer(recipients: store.sortedContacts.map(\.phone), body: store.smsBody(name: app.displayName))
+            SMSComposer(recipients: textRecipients, body: store.smsBody(name: app.displayName))
                 .ignoresSafeArea()
         }
+    }
+
+    /// Contacts on Convoy were alerted by the server; the rest get the text. If nothing got out, everyone does.
+    private var textRecipients: [String] {
+        if case .sent = store.sos, !store.textOnlyContacts.isEmpty { return store.textOnlyContacts.map(\.phone) }
+        return store.sortedContacts.map(\.phone)
     }
 
     @ViewBuilder private func page(_ p: SafetyPage) -> some View {
@@ -97,6 +110,8 @@ struct SOSSheet: View {
                 Text("Sending SOS…").font(.system(size: 17, weight: .semibold))
             }
             .padding(.top, 12)
+        case .waiting(let attempts):
+            waitingPanel(attempts: attempts)
         case .sent(_, let alerted):
             activePanel(alerted: alerted)
         case .failed(let m):
@@ -109,8 +124,7 @@ struct SOSSheet: View {
             PulsingBeacon()
             VStack(spacing: 6) {
                 Text("SOS is active").font(.system(size: 26, weight: .bold))
-                Text(alerted > 0 ? "\(alerted) \(alerted == 1 ? "person" : "people") on Convoy alerted with your location."
-                                 : "Saved. Text your contacts so they know.")
+                Text(sentSummary(alerted))
                     .font(.system(size: 15)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if let c = (store.lastFix ?? LocationService.shared.currentLocation)?.coordinate {
                     Label(String(format: "%.5f, %.5f", c.latitude, c.longitude), systemImage: "location.fill")
@@ -132,6 +146,37 @@ struct SOSSheet: View {
             .buttonStyle(PressScale())
         }
         .padding(.top, 8)
+    }
+
+    /// Exactly who was alerted. "Alerted" means Convoy sent it, not that somebody has read it.
+    private func sentSummary(_ alerted: Int) -> String {
+        guard alerted > 0 else { return "Saved, but nobody on Convoy could be alerted. Text your contacts so they know." }
+        var who: [String] = []
+        if store.alertedRiders > 0 { who.append("\(store.alertedRiders) rider\(store.alertedRiders == 1 ? "" : "s") on your ride") }
+        if store.alertedContacts > 0 { who.append("\(store.alertedContacts) emergency contact\(store.alertedContacts == 1 ? "" : "s") on Convoy") }
+        let names = who.isEmpty ? "\(alerted) \(alerted == 1 ? "person" : "people") on Convoy" : who.joined(separator: " and ")
+        return "Alert sent to \(names). They see where you are until you tap I'm safe."
+    }
+
+    private func waitingPanel(attempts: Int) -> some View {
+        VStack(spacing: 18) {
+            ProgressView().controlSize(.large).tint(sosRed).frame(width: 96, height: 96).background(sosRed.opacity(0.14), in: Circle())
+            VStack(spacing: 6) {
+                Text("Not sent yet").font(.title2.bold())
+                Text("No connection. Convoy keeps trying, also if you leave this screen. A text or a call may get through first.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            VStack(spacing: 10) {
+                Button { call("112") } label: { wideButton("Call 112", "phone.fill", style: .tinted(sosRed)) }
+                if !store.contacts.isEmpty {
+                    Button { texting = true } label: { wideButton("Text my contacts", "message.fill", style: .primary) }
+                }
+                Button { Task { await store.cancelUnsentSOS() } } label: { wideButton("Cancel SOS", "xmark", style: .tinted(.white)) }
+            }
+            .buttonStyle(PressScale())
+        }
+        .padding(.top, 8)
+        .accessibilityElement(children: .contain)
     }
 
     private func failedPanel(_ message: String) -> some View {
@@ -860,4 +905,8 @@ struct SMSComposer: UIViewControllerRepresentable {
         init(dismiss: DismissAction) { self.dismiss = dismiss }
         func messageComposeViewController(_ c: MFMessageComposeViewController, didFinishWith result: MessageComposeResult) { dismiss() }
     }
+}
+
+private extension SafetyStore.SOSState {
+    var isWaiting: Bool { if case .waiting = self { return true } else { return false } }
 }

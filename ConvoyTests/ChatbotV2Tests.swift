@@ -118,7 +118,7 @@ struct ToolSelectionTests {
         #expect(union.isSubset(of: all))
         #expect(all.isSubset(of: union), "unreachable: \(all.subtracting(union))")
         #expect(ChatTools.schemas(named: all).count == all.count)
-        #expect(ChatTools.allToolNames.count == 24)   // 23 existing + cancel_ride_planning
+        #expect(ChatTools.allToolNames.count == 26)   // 24 + get_my_location, get_weather
     }
 
     @Test func selectedSchemasAreMuchSmallerThanAll() {
@@ -395,5 +395,36 @@ struct ChatReopenIntentTests {
         for t in ["Plan a ride to Ooty", "What rides do I have?", "Is the review screen open on weekends at Guindy park? I'd love to see it"] {
             #expect(!ChatbotEngine.isReopenReviewRequest(t), "\(t)")
         }
+    }
+}
+
+@Suite("Chatbot · location & weather")
+struct ChatLocationTests {
+    @Test func currentLocationPhrasings() {
+        for s in ["current location", "My current location", "from my curent location", "here", "where I am",
+                  "my location please", "use GPS"] {
+            #expect(ChatTools.isCurrentLocationPhrase(s), "\(s)")
+        }
+        for s in ["Indiranagar", "Hebbal flyover", "Whitefield"] { #expect(!ChatTools.isCurrentLocationPhrase(s), "\(s)") }
+    }
+
+    @Test func sameNameFarAwayPicksTheNearOne() {
+        let blr = Coord(lat: 12.97, lon: 77.59)
+        let near = place("Nandi Hills", lat: 13.37, lon: 77.68), far = place("Nandi Hills", lat: 17.38, lon: 78.48)
+        #expect(DestinationResolver.decide(query: "Nandi Hills", options: [far, near], purpose: .destination, near: blr) == .unique(near))
+        // Without the rider's location it still asks.
+        #expect(DestinationResolver.decide(query: "Nandi Hills", options: [far, near], purpose: .destination) == .choose([far, near]))
+    }
+
+    @Test func weatherAndLocationToolsAreOffered() {
+        let d = RidePlanDraft()
+        #expect(ChatToolSelector.select(lastUserText: "will it rain in Coorg?", draft: d).contains("get_weather"))
+        #expect(ChatToolSelector.select(lastUserText: "where am i", draft: d).contains("get_my_location"))
+        #expect(ChatToolSelector.select(lastUserText: "waterfalls near me", draft: d).contains("search_places"))
+    }
+
+    @Test func v2NeverGetsToolsItsServerRejects() {
+        #expect(ChatTools.v2Pending.isSubset(of: Set(ChatTools.allToolNames)))
+        #expect(ChatTools.allToolNames.count - ChatTools.v2Pending.count <= 26)   // groq-proxy-v2 MAX_TOOLS
     }
 }

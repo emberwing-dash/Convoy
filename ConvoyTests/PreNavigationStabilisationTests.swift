@@ -137,6 +137,7 @@ import Testing
 
         let friend = ProfileRow(id: UUID(), username: "rahul_bullet", display_name: "Rahul", avatar_data: nil)
         app.friends = [friend]
+        app.backendUserId = nil   // a ride kept only on this phone (no account): the invite is local
 
         let success = await app.inviteFriendToRide(rideId: targetRide.id, friend: friend)
         #expect(success == true)
@@ -175,19 +176,37 @@ import Testing
             rsvp: .invited(by: "Vikram"),
             code: "CRG888"
         )
+        app.backendUserId = UUID()   // signed in before the rides load (setting it re-claims local data)
         app.rides = [invitedRide]
 
         #expect(invitedRide.acceptedRiders.count == 1)
         #expect(invitedRide.invitedRiders.count == 1)
 
+        // The server is unreachable in tests: an acceptance it never confirmed must not show me as going
+        // (it used to, and the organiser never saw the rider).
         let accepted = await app.acceptRideInvitation(rideId: invitedRide.id)
-        #expect(accepted == true)
+        #expect(accepted == false)
+        #expect(app.lastSocialError?.isEmpty == false)
 
         let updatedRide = app.rides.first { $0.id == invitedRide.id }
-        #expect(updatedRide?.rsvp == .going)
-        #expect(updatedRide?.acceptedRiders.count == 2)
-        #expect(updatedRide?.invitedRiders.isEmpty == true)
-        #expect(updatedRide?.isSolo == false)
+        #expect(updatedRide?.rsvp == .invited(by: "Vikram"))
+        #expect(updatedRide?.acceptedRiders.count == 1)
+        #expect(updatedRide?.invitedRiders.count == 1)
+        app.backendUserId = nil
+    }
+
+    @Test func inviteTheServerRefusesIsNotShownOnTheRoster() async {
+        let app = AppState()
+        let ride = Ride(title: "Loop", place: "Nandi", subtitle: "", tag: "Group ride", departs: Date(),
+                        riders: [Rider(name: "Me", status: .accepted, role: "organiser")],
+                        distance: "60 km", duration: "1h", displayDate: "", displayTime: "", organiser: "you", code: "LOOP01")
+        app.backendUserId = UUID()   // signed in, but the server can't be reached in tests
+        app.rides = [ride]
+        let friend = ProfileRow(id: UUID(), username: "rahul", display_name: "Rahul", avatar_data: nil)
+        let ok = await app.inviteFriendToRide(rideId: ride.id, friend: friend)
+        #expect(ok == false)
+        #expect(app.rides.first?.invitedRiders.isEmpty == true)
+        app.backendUserId = nil
     }
 
     @Test func leaveCrewRemovesUserFromCrew() async {
@@ -584,7 +603,8 @@ import Testing
         #expect(app.rides.contains(where: { $0.id == rideId }) == false)
     }
 
-    @Test func createCrewWithAuthenticatedUserSucceedsWithoutRLSViolation() async throws {
+    @Test(.enabled(if: BackendIsolationTests.stagingConfigured, "needs a staging Supabase (CONVOY_TEST_SUPABASE_URL)"))
+    func createCrewWithAuthenticatedUserSucceedsWithoutRLSViolation() async throws {
         let userId = try await SupabaseManager.shared.ensureAuthenticatedUser(displayName: "TestAdmin", handle: "testadmin")
         
         let randomSuffix = Int.random(in: 1000...9999)
@@ -600,7 +620,8 @@ import Testing
         #expect(crewId != UUID())
     }
 
-    @Test func testCreateCrewDilliBoysMatchesUserFlow() async throws {
+    @Test(.enabled(if: BackendIsolationTests.stagingConfigured, "needs a staging Supabase (CONVOY_TEST_SUPABASE_URL)"))
+    func testCreateCrewDilliBoysMatchesUserFlow() async throws {
         let app = AppState()
         let n = "Dilli boys"
         let code = CrewGroup.makeCode(name: n)

@@ -3,23 +3,6 @@ import SwiftUI
 import MapKit
 import CoreLocation
 
-// MARK: - POI results loader (real MapKit data)
-
-@MainActor @Observable
-final class POIResults {
-    var results: [StopPlace] = []
-    var isLoading = false
-    private var loadedKind: StopKind?
-
-    func load(kind: StopKind, near center: CLLocationCoordinate2D) async {
-        if loadedKind == kind, !results.isEmpty { return }
-        isLoading = true
-        defer { isLoading = false }
-        loadedKind = kind
-        results = await POIFinder.shared.findPlaces(kind: kind, near: center)
-    }
-}
-
 // MARK: - Navigation
 
 struct RideNavView: View {
@@ -29,25 +12,39 @@ struct RideNavView: View {
 
     enum Alert: Equatable {
         case none
-        case stopAdded(StopPlace, StopKind)
+        case stopAdded(ViaStop)
         case rerouting
     }
-    enum Panel: Equatable { case none, addStop, category(StopKind), riders, endRide }
+    enum Panel: Equatable { case none, endRide }
+    /// One sheet at a time; the map and the turn banner stay usable above the smaller ones.
+    enum NavSheet: Identifiable {
+        case riders, nearby, consent, sos, sosAlert(SOSAlert)
+        var id: String {
+            switch self {
+            case .riders: "riders"; case .nearby: "nearby"; case .consent: "consent"; case .sos: "sos"
+            case .sosAlert(let a): a.id.uuidString
+            }
+        }
+    }
     enum Phase { case riding, arriving, arrived }
 
     @State private var alert: Alert = .none
     @State private var panel: Panel = .none
     @State private var phase: Phase = .riding
-    @State private var sos: SOSState = .off
-    @State private var stop: (StopPlace, StopKind)? = nil
-    @State private var sosCount = 3
-    enum SOSState { case off, sending, sent }
+    @State private var sheet: NavSheet?
+    @State private var nearby = NearbyStopsModel()
+    @State private var detour: DetourState?
+    @State private var detourTask: Task<Void, Never>?
+    /// Stops still ahead on the route being ridden.
+    @State private var viaStops: [ViaStop] = []
 
     @State private var isSheetExpanded = false
     @State private var isVoiceMuted = false
     // Ride menu and settings shared with the free ride (RideHUD).
     @State private var showMenu = false
     @State private var takingPhoto = false
+    @AppStorage(RideAlertPrefs.quietKey) private var quietUpdates = true
+    @AppStorage(RideAlertPrefs.importantKey) private var importantAlerts = true
     @AppStorage("ride.mapStyle") private var mapStyle = 0
     @AppStorage("ride.buildings3D") private var buildings3D = true
 
@@ -59,7 +56,6 @@ struct RideNavView: View {
     @State private var announcedThresholds: Set<String> = []
     @State private var offRouteTask: Task<Void, Never>? = nil
     @State private var isRerouting = false
-    @State private var poiResults = POIResults()
     /// Along-route progress to each turn (nil until a road route is loaded).
     @State private var navProgress: NavProgress?
     /// The planned route is an estimate and Apple Maps couldn't give real turns: no turn prompts.
@@ -102,6 +98,21 @@ struct RideNavView: View {
         return loc.distance(from: CLLocation(latitude: dest.latitude, longitude: dest.longitude))
     }
 
+    private static let newsTransition = AnyTransition.scale(scale: 0.7, anchor: .leading).combined(with: .opacity)
+
+    /// Group alerts belong to the active group ride, and an SOS always comes first.
+    private var shownWarning: RallyCoordinator.RallyWarning? {
+        guard phase == .riding, session.lifecyclePhase == nil || session.lifecyclePhase == .active,
+              SOSAlertStore.shared.banner == nil else { return nil }
+        return rally.activeBanner
+    }
+
+    /// About 12 seconds before the next turn (at least 150 m) the rider needs the instruction and nothing else.
+    private var turnIsClose: Bool {
+        guard phase == .riding, currentStepIndex < navSteps.count, let v = locationService.currentLocation?.speed, v > 1.5 else { return false }
+        return distanceToStep(navSteps[currentStepIndex]) < max(150, v * 12)
+    }
+
     var body: some View {
         ZStack {
             liveNavigationMap
@@ -109,45 +120,51 @@ struct RideNavView: View {
             VStack(spacing: 0) {
                 topTurnBanner.padding(.top, 6).padding(.horizontal, 12)
 
-                // Honest sharing status (and, in Debug builds, the pack-alert test profile).
+                if let a = SOSAlertStore.shared.banner {
+                    SOSBanner(a: a).padding(.horizontal, 12).padding(.top, 8)
+                }
+
+                // One line for the group: normally a small pill, and for a few seconds the news itself.
                 HStack(spacing: 8) {
-                    if currentRide != nil { TrackingStatusChip(status: session.trackingStatus) }
+                    if let card = session.currentCard {
+                        RideEventCard(item: card, actionTitle: cardActionTitle(card),
+                                      onAction: { handleCardAction(card) }, onDismiss: { session.dismissCard() })
+                            .transition(Self.newsTransition)
+                    } else if let warning = shownWarning {
+                        RallyBannerView(warning: warning, onOpen: { rally.dismissBanner(); sheet = .riders },
+                                        onDismiss: { rally.dismissBanner() })
+                            .transition(Self.newsTransition)
+                    } else {
+                    if let lifecyclePhase = session.lifecyclePhase, lifecyclePhase != .active, currentRide != nil {
+                        RideLifecycleBadge(phase: lifecyclePhase)
+                    }
+                    if isGroupRide { ConvoyGroupPill(ride: currentRide, me: app.backendUserId) { sheet = .riders } }
+                    // Sharing is shown when it needs a look; the live state is part of the riders sheet.
+                    if currentRide != nil, !isGroupRide || session.trackingStatus != .live {
+                        Button { sheet = isGroupRide ? .riders : nil } label: { TrackingStatusChip(status: session.trackingStatus) }
+                            .buttonStyle(.plain).disabled(!isGroupRide)
+                    }
                     if isApproximateRoute {
                         Label("Approximate route · no turn-by-turn", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                             .font(.system(size: 11, weight: .semibold)).foregroundStyle(Hue.honey)
                             .padding(.horizontal, 10).frame(height: 30)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .environment(\.colorScheme, .dark)
+                            .rideGlass(Capsule())
                     }
-                    Spacer()
-                    #if DEBUG
-                    if currentRide != nil { RallyProfileChip() }
-                    #endif
+                    }
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
 
-                // MARK: - Rally warning banner
-                if let banner = rally.activeBanner, phase == .riding {
-                    RallyBannerView(warning: banner) { rally.dismissBanner() }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                // Ride events: stops added, riders arriving or leaving.
-                if let card = session.currentCard {
-                    RideEventCard(item: card,
-                                  actionTitle: cardActionTitle(card),
-                                  onAction: { handleCardAction(card) },
-                                  onDismiss: { session.dismissCard() })
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
                 Spacer()
 
-                if phase != .arrived {
+                if let detour {
+                    DetourCard(state: detour, isGroup: isGroupRide,
+                               onConfirm: { confirmDetour(tellGroup: $0) },
+                               onRetry: { previewDetour(detour.stop, kind: detour.kind) },
+                               onCancel: cancelDetour)
+                        .padding(.horizontal, 12).padding(.bottom, 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if phase != .arrived {
                     HStack(alignment: .bottom) {
                         speedBadge
                         Spacer()
@@ -176,20 +193,8 @@ struct RideNavView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if panel != .none && panel != .endRide {
-                Color.black.opacity(0.55).ignoresSafeArea()
-                    .onTapGesture { panel = .none }
-                    .transition(.opacity)
-            }
-
-            sheets
-
             if panel == .endRide {
                 endRideDialog.transition(.scale(scale: 0.96).combined(with: .opacity))
-            }
-
-            if sos != .off {
-                sosOverlay.transition(.opacity)
             }
 
             if isRerouting {
@@ -200,8 +205,7 @@ struct RideNavView: View {
                             .cvText(13, .semibold, inter: true)
                     }
                     .padding(.horizontal, 14).frame(height: 36)
-                    .background(CV.surface.opacity(0.94), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                    .rideGlass(Capsule())
                     .padding(.top, 130)
                     Spacer()
                 }
@@ -214,15 +218,40 @@ struct RideNavView: View {
         .animation(.snappy(duration: 0.25), value: isRerouting)
         .animation(.snappy(duration: 0.3), value: RallyCoordinator.shared.activeBanner?.id)
         .animation(.snappy(duration: 0.3), value: session.currentCard?.id)
+        .animation(.snappy(duration: 0.3), value: SOSAlertStore.shared.banner?.id)
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .rideMenuSheet(isPresented: $showMenu) { navMenuContent }
+        .sheet(item: $sheet, onDismiss: askAboutSharing) { which in
+            switch which {
+            case .riders: ConvoyRidersSheet(ride: currentRide) { id in
+                if let r = liveLocationManager.otherRidersLocations[id] { sheet = nil; focusOnRider(r) }
+            }
+            case .nearby: NearbyStopsSheet(model: nearby, destination: destinationCoordinate.map(Coord.init)) { place in
+                sheet = nil
+                previewDetour(ViaStop(name: place.name, coord: place.coord), kind: place.category.stopKind)
+            }
+            case .consent: ShareLocationSheet(rideTitle: currentRide?.title ?? "this ride", riders: session.groupSize) { share in
+                sheet = nil
+                Task { await session.setLocationSharing(share) }
+            }
+            case .sos: SOSSheet().presentationDragIndicator(.visible).presentationCornerRadius(32)
+            case .sosAlert(let a): SOSAlertView(alert: SOSAlertStore.shared.alerts.first { $0.id == a.id } ?? a)
+            }
+        }
+        .onChange(of: session.needsSharingAnswer, initial: true) { _, _ in askAboutSharing() }
+        .onChange(of: turnIsClose, initial: true) { _, close in rally.turnIsClose = close }
+        .onDisappear { rally.turnIsClose = false }
+        .onChange(of: SOSAlertStore.shared.shown?.id, initial: true) { _, id in
+            if id != nil, let a = SOSAlertStore.shared.shown { showMenu = false; sheet = .sosAlert(a) }
+        }
+        .animation(.snappy(duration: 0.3), value: detour?.stop.id)
         .fullScreenCover(isPresented: $takingPhoto) {
             CameraCapture { data in
                 takingPhoto = false
                 guard let data else { return }
-                app.activeRideMedia.append(RideMediaItem(rideId: currentRide?.id, type: .photo, photoData: data))
+                app.captureRidePhoto(data, rideId: currentRide?.id)
             }
             .ignoresSafeArea()
         }
@@ -230,15 +259,20 @@ struct RideNavView: View {
             session.isNavVisible = true
             session.markFeedSeen()
             if let r = currentRide {
-                // Starts (or rejoins) the ride session: GPS, sharing and pack alerts keep running
-                // after this screen closes — only ending/leaving the ride stops them.
-                app.startRide(id: r.id)
+                // Returning from another screen never restarts an active session.
+                // Never start the official session if this ride is in meetup/return-home/completed.
+                let lp = RideLifecycleManager.shared.snapshot
+                let blockedByLifecycle = lp?.rideId == r.id && (lp?.phase == .returnHome || lp?.phase == .completed)
+                if !(session.isActive && session.rideId == r.id), !blockedByLifecycle {
+                    app.startRide(id: r.id)
+                }
             } else {
                 locationService.startNavigationTracking()
             }
             setupConfirmedRoute()
         }
         .onDisappear {
+            detourTask?.cancel()
             // Leaving the map does NOT stop the ride (GPS and sharing belong to the session).
             session.isNavVisible = false
         }
@@ -265,8 +299,14 @@ struct RideNavView: View {
                 offRouteTask?.cancel()
                 offRouteTask = Task {
                     try? await Task.sleep(for: .seconds(4))
-                    guard !Task.isCancelled else { return }
-                    await reroute()
+                    // Keep trying while still off route (no signal, or Apple had no route): a new route
+                    // clears "off route", which cancels this task.
+                    var first = true
+                    while !Task.isCancelled, locationService.isOffRoute {
+                        await reroute(announce: first)
+                        first = false
+                        try? await Task.sleep(for: .seconds(15))
+                    }
                 }
             } else {
                 offRouteTask?.cancel()
@@ -277,6 +317,17 @@ struct RideNavView: View {
     // MARK: - Route setup
 
     private func setupConfirmedRoute() {
+        // Rerouted or with stops added earlier on this ride: carry on with that, not with the original plan.
+        if let ride = currentRide, let saved = RideRoute.load(ride.id), saved.coords.count > 1 {
+            locationService.setRoute(saved.coords.map(\.cl))
+            navSteps = saved.steps
+            viaStops = saved.stops
+            loadProgress(route: saved.coords, steps: saved.steps)
+            if let loc = locationService.currentLocation { updateCamera(location: loc, heading: locationService.currentHeading) }
+            return
+        }
+        viaStops = zip(currentRide?.plan.stops ?? app.draft.stops, currentRide?.plan.stopCoords ?? app.draft.stopCoords)
+            .map { ViaStop(name: $0, coord: $1, planned: true) }
         let selectedRoute = currentRide?.plan.selected ?? app.draft.selected
         let isEstimate = selectedRoute?.isEstimate ?? false
         if let route = selectedRoute {
@@ -456,33 +507,155 @@ struct RideNavView: View {
 
     // MARK: - Reroute
 
-    private func reroute() async {
+    /// Back onto the planned route: a detour to a point on the plan just ahead, then the rest of the
+    /// plan, so the chosen style and planned stops are kept. Only when the plan is nearly over (or no
+    /// detour could be found) does it fall back to the fastest route to the destination.
+    private func reroute(announce: Bool = true) async {
         guard let dest = destinationCoordinate,
               let current = locationService.currentLocation?.coordinate else { return }
         await MainActor.run {
             isRerouting = true
-            NavigationVoice.shared.speak("Rerouting.")
+            if announce { NavigationVoice.shared.speak("Rerouting.") }
         }
 
+        let plan = locationService.routePolyline.map(Coord.init)
+        let planSteps = navSteps
+        let progress = locationService.routeProgressIndex
+        let stops = RouteDetour.remaining(viaStops, route: plan, progress: progress, rider: Coord(current))
+        if let join = RouteDetour.rejoin(route: plan, progress: progress, rider: Coord(current), stops: stops),
+           let detour = await Self.directions(from: current, to: plan[join].cl) {
+            let merged = RerouteJoin.merge(detour: detour.coords, detourSteps: detour.steps,
+                                           route: plan, steps: planSteps, rejoinIndex: join)
+            applyRoute(merged.route, steps: merged.steps, stops: stops)
+            return
+        }
+        // Straight to the destination only when no stop would be lost by it. Otherwise the route stays and
+        // the next try (every 15 s while off route) may work.
+        if stops.isEmpty, let direct = await Self.directions(from: current, to: dest) {
+            applyRoute(direct.coords, steps: direct.steps, stops: [])
+        } else {
+            isRerouting = false
+        }
+    }
+
+    private func applyRoute(_ route: [Coord], steps: [NavStep], stops: [ViaStop]) {
+        locationService.setRoute(route.map(\.cl))
+        navSteps = steps
+        viaStops = stops
+        loadProgress(route: route, steps: steps)
+        isApproximateRoute = false
+        isRerouting = false
+        if let id = currentRide?.id, session.isActive { RideRoute(coords: route, steps: steps, stops: stops).save(id) }
+    }
+
+    // MARK: - Stops on the way
+
+    private func askAboutSharing() {
+        guard session.needsSharingAnswer, sheet == nil, !showMenu else { return }
+        sheet = .consent
+    }
+
+    /// A menu row that opens another sheet: the menu has to be gone first.
+    private func afterMenu(_ next: @escaping () -> Void) {
+        showMenu = false
+        Task { try? await Task.sleep(for: .milliseconds(450)); next() }
+    }
+
+    private static func leg(_ a: Coord, _ b: Coord) async -> RouteLeg? {
         let req = MKDirections.Request()
-        req.source = MKMapItem(placemark: MKPlacemark(coordinate: current))
-        req.destination = MKMapItem(placemark: MKPlacemark(coordinate: dest))
+        req.source = MKMapItem(placemark: MKPlacemark(coordinate: a.cl))
+        req.destination = MKMapItem(placemark: MKPlacemark(coordinate: b.cl))
         req.transportType = .automobile
+        guard let r = try? await MKDirections(request: req).calculate().routes.first else { return nil }
+        return RouteLeg(coords: r.polyline.coords.map(Coord.init), steps: r.steps.compactMap(NavStep.from),
+                        meters: r.distance, seconds: r.expectedTravelTime)
+    }
 
-        do {
-            let res = try await MKDirections(request: req).calculate()
-            guard let r = res.routes.first else { throw URLError(.badServerResponse) }
-            let steps = r.steps.compactMap(NavStep.from)
-            await MainActor.run {
-                locationService.setRoute(r.polyline.coords)
-                navSteps = steps
-                loadProgress(route: r.polyline.coords.map(Coord.init), steps: steps)
-                isApproximateRoute = false
-                isRerouting = false
-            }
-        } catch {
-            await MainActor.run { isRerouting = false }
+    private func plannedDetour(_ stop: ViaStop) async -> DetourPreview? {
+        guard let loc = locationService.currentLocation else { return nil }
+        let route = locationService.routePolyline.map(Coord.init), progress = locationService.routeProgressIndex, rider = Coord(loc.coordinate)
+        return await RouteDetour.plan(place: stop, route: route, steps: navSteps, progress: progress, rider: rider,
+                                      stops: RouteDetour.remaining(viaStops, route: route, progress: progress, rider: rider),
+                                      directions: Self.leg)
+    }
+
+    /// Works out what the stop would do to the route and shows it. Nothing changes yet.
+    private func previewDetour(_ stop: ViaStop, kind: StopKind) {
+        detourTask?.cancel()
+        detour = .working(stop, kind)
+        detourTask = Task {
+            let p = await plannedDetour(stop)
+            guard !Task.isCancelled, detour?.stop.id == stop.id else { return }
+            if let p { detour = .ready(p, kind); show(p.changed + [p.riderAt]) } else { detour = .failed(stop, kind) }
         }
+    }
+
+    private func cancelDetour() {
+        detourTask?.cancel()
+        detour = nil
+        recentreOnUser()
+    }
+
+    private func confirmDetour(tellGroup: Bool) {
+        guard case .ready(let shown, let kind) = detour else { return }
+        detour = .working(shown.stop, kind)
+        detourTask?.cancel()
+        detourTask = Task {
+            // Worked out again from where the rider is now: they kept riding while they read the card.
+            guard let p = await plannedDetour(shown.stop), !Task.isCancelled else {
+                if !Task.isCancelled { detour = .failed(shown.stop, kind) }
+                return
+            }
+            let kept = RouteDetour.remaining(viaStops, route: locationService.routePolyline.map(Coord.init),
+                                             progress: locationService.routeProgressIndex, rider: p.riderAt)
+            applyRoute(p.route, steps: p.steps, stops: kept + [p.stop])
+            detour = nil
+            if tellGroup {
+                session.addStop(StopPlace(name: p.stop.name, address: "", coordinate: p.stop.coord.cl), kind: kind)
+            }
+            alert = .stopAdded(p.stop)
+            recentreOnUser()
+            try? await Task.sleep(for: .seconds(8))
+            if alert == .stopAdded(p.stop) { alert = .none }
+        }
+    }
+
+    private func removeStop(_ stop: ViaStop) {
+        alert = .none
+        guard let loc = locationService.currentLocation else { return }
+        isRerouting = true
+        Task {
+            let route = locationService.routePolyline.map(Coord.init), progress = locationService.routeProgressIndex, rider = Coord(loc.coordinate)
+            let left = RouteDetour.remaining(viaStops, route: route, progress: progress, rider: rider)
+            if let r = await RouteDetour.without(stop, route: route, steps: navSteps, progress: progress, rider: rider, stops: left, directions: Self.leg) {
+                applyRoute(r.route, steps: r.steps, stops: left.filter { $0.id != stop.id })
+                if let mine = session.sharedStops.first(where: { $0.addedBy == app.backendUserId && $0.name == stop.name }) { session.removeStop(mine.id) }
+            } else {
+                isRerouting = false
+                session.warn("Couldn't take the stop out", "Your route hasn't changed. Try again with a connection.")
+            }
+        }
+    }
+
+    private func show(_ coords: [Coord]) {
+        guard let a = coords.map(\.lat).min(), let b = coords.map(\.lat).max(),
+              let c = coords.map(\.lon).min(), let d = coords.map(\.lon).max() else { return }
+        isTrackingUser = false
+        withAnimation(.easeInOut(duration: 0.5)) {
+            // Extra room below, where the card is.
+            cameraPosition = .region(.init(center: .init(latitude: (a + b) / 2 - (b - a) * 0.25, longitude: (c + d) / 2),
+                                           span: .init(latitudeDelta: max(0.01, (b - a) * 2.2), longitudeDelta: max(0.01, (d - c) * 1.5))))
+        }
+    }
+
+    private static func directions(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) async
+        -> (coords: [Coord], steps: [NavStep])? {
+        let req = MKDirections.Request()
+        req.source = MKMapItem(placemark: MKPlacemark(coordinate: a))
+        req.destination = MKMapItem(placemark: MKPlacemark(coordinate: b))
+        req.transportType = .automobile
+        guard let r = try? await MKDirections(request: req).calculate().routes.first else { return nil }
+        return (r.polyline.coords.map(Coord.init), r.steps.compactMap(NavStep.from))
     }
 
     // MARK: - Map
@@ -546,10 +719,26 @@ struct RideNavView: View {
                 }
             }
 
-            ForEach(session.sharedStops) { s in
+            if case .ready(let p, _) = detour {
+                MapPolyline(coordinates: p.changed.map(\.cl))
+                    .stroke(Hue.ember, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round, dash: [2, 12]))
+            }
+            if let detour, !viaStops.contains(where: { $0.id == detour.stop.id }) {
+                Marker(detour.stop.name, systemImage: detour.kind.symbol, coordinate: detour.stop.coord.cl).tint(Hue.ember)
+            }
+            ForEach(viaStops) { s in
+                Marker(s.name, systemImage: "mappin", coordinate: s.coord.cl).tint(Hue.ember)
+            }
+
+            ForEach(session.sharedStops.filter { s in !viaStops.contains { $0.name == s.name } }) { s in
                 Annotation(s.name, coordinate: s.coordinate) {
-                    sharedStopPin(s)
+                    Button { previewDetour(ViaStop(name: s.name, coord: Coord(s.coordinate)), kind: s.stopKind) } label: { sharedStopPin(s) }
+                        .buttonStyle(.plain).accessibilityHint("Shows the detour to this stop")
                 }
+            }
+
+            ForEach(SOSAlertStore.shared.alerts) { a in
+                if let c = a.coordinate { Marker("\(a.name) · SOS", systemImage: "sos", coordinate: c).tint(.red) }
             }
         }
         .mapStyle(RideHUD.mapStyle(mapStyle, buildings3D: buildings3D, poi: .including([.gasStation, .restaurant])))
@@ -599,27 +788,10 @@ struct RideNavView: View {
         switch card.action {
         case .showStop(let id): if let s = session.sharedStops.first(where: { $0.id == id }) { focus(on: s) }
         case .showRider(let id): if let r = liveLocationManager.otherRidersLocations[id] { focusOnRider(r) }
-        case .openRiders: panel = .riders
+        case .openRiders: sheet = .riders
         case .none: break
         }
         session.dismissCard()
-    }
-
-    private func stopPin(_ s: (StopPlace, StopKind)) -> some View {
-        HStack(spacing: 6) {
-            Text(s.0.name)
-                .cvText(12, .semibold, color: .white, inter: true)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .frame(height: 27)
-                .background(navPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            Image(systemName: s.1.symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.black)
-                .frame(width: 34, height: 34)
-                .background(s.1.tint, in: Circle())
-                .overlay(Circle().strokeBorder(.white, lineWidth: 2))
-        }
     }
 
     // MARK: - Turn banner
@@ -758,8 +930,7 @@ struct RideNavView: View {
             Text("km/h").cvText(12, .bold, color: CV.route, inter: true)
         }
         .frame(width: 84, height: 84)
-        .background(RideHUD.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+        .rideGlass(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(currentSpeedKmh) kilometres per hour")
     }
@@ -776,7 +947,7 @@ struct RideNavView: View {
                            tint: isVoiceMuted ? CV.muted : CV.text,
                            label: isVoiceMuted ? "Turn voice guidance on" : "Mute voice guidance") { toggleVoice() }
             RideMusicButton()
-            RideSOSButton { startSOS() }
+            RideSOSButton { sheet = .sos }
         }
     }
 
@@ -789,15 +960,16 @@ struct RideNavView: View {
     private var endTitle: String { !isGroupRide ? "End ride" : isOrganiser ? "End for everyone" : "Leave ride" }
 
     @ViewBuilder private var navMenuContent: some View {
-        RideMenuHeader(stats: navStats) { showMenu = false; startSOS() }
+        RideMenuHeader(stats: navStats) { afterMenu { sheet = .sos } }
         RideMenuSection {
-            RideMenuRow(symbol: "fuelpump", title: "Find fuel nearby") { showMenu = false; panel = .category(.fuel) }
-            RideMenuDivider()
-            RideMenuRow(symbol: "mappin.and.ellipse", title: "Add a stop",
-                        trailing: stop.map { $0.0.name }) { showMenu = false; panel = .addStop }
+            RideMenuRow(symbol: "fuelpump", title: "Fuel, repair, food and more") { afterMenu { sheet = .nearby } }
+            ForEach(viaStops) { stop in
+                RideMenuDivider()
+                RideMenuRow(symbol: "mappin.slash", title: "Skip \(stop.name)") { showMenu = false; removeStop(stop) }
+            }
             if isGroupRide || !liveLocationManager.visibleRiders.isEmpty {
                 RideMenuDivider()
-                RideMenuRow(symbol: "person.3", title: "Riders", trailing: "\(ridersOnMap)") { showMenu = false; panel = .riders }
+                RideMenuRow(symbol: "person.3", title: "Riders", trailing: "\(ridersOnMap)") { afterMenu { sheet = .riders } }
             }
         }
         RideMenuSection {
@@ -824,6 +996,13 @@ struct RideNavView: View {
             RideMenuToggle(symbol: "speaker.wave.2", title: "Voice guidance", subtitle: "Spoken turns and alerts",
                            isOn: Binding(get: { !isVoiceMuted }, set: { on in if on == isVoiceMuted { toggleVoice() } }))
         }
+        if isGroupRide {
+            RideMenuSection {
+                RideMenuToggle(symbol: "bell.slash", title: "Quiet group updates", subtitle: "Small news stays in Convoy riders", isOn: $quietUpdates)
+                RideMenuDivider()
+                RideMenuToggle(symbol: "exclamationmark.bubble", title: "Important group alerts", subtitle: "When somebody drops away", isOn: $importantAlerts)
+            }
+        }
         RideMapStyleSection(style: $mapStyle, buildings3D: $buildings3D)
         RideEndButton(title: endTitle) { showMenu = false; panel = .endRide }
     }
@@ -835,50 +1014,20 @@ struct RideNavView: View {
         switch alert {
         case .none:
             EmptyView()
-        case .stopAdded(let place, let kind):
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: kind.symbol)
-                        .font(.system(size: 18))
-                        .foregroundStyle(.black)
-                        .frame(width: 44, height: 44)
-                        .background(kind.tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Stop shared with your group")
-                            .cvText(15, .bold, inter: true)
-                        Text("Everyone on this ride can see \(place.name) on their map.")
-                            .cvText(13, color: CV.text.opacity(0.7), lineHeight: 18, inter: true)
-                            .lineLimit(2)
-                    }
-                    Spacer()
-                    Text("now").cvText(12, color: CV.text.opacity(0.5), inter: true)
+        case .stopAdded(let stop):
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(Hue.ember)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Stop added").font(.headline).foregroundStyle(CV.text)
+                    Text(stop.name).font(.subheadline).foregroundStyle(CV.muted).lineLimit(1)
                 }
-                HStack(spacing: 10) {
-                    Button {
-                        if let mine = session.sharedStops.first(where: { $0.addedBy == app.backendUserId }) {
-                            session.removeStop(mine.id)
-                        }
-                        stop = nil
-                        alert = .none
-                    } label: {
-                        Text("Undo")
-                            .cvText(15, .semibold, inter: true)
-                            .frame(maxWidth: .infinity).frame(height: 40)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                    }
-                    Button { alert = .none } label: {
-                        Text("Done")
-                            .cvText(15, .semibold, color: CV.onAccent, inter: true)
-                            .frame(maxWidth: .infinity).frame(height: 40)
-                            .background(CV.accent, in: Capsule())
-                    }
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 14)
+                Spacer(minLength: 4)
+                Button("Undo") { removeStop(stop) }
+                    .font(.subheadline.bold()).foregroundStyle(CV.text).buttonStyle(.plain)
+                    .padding(.horizontal, 16).frame(minHeight: 44).background(.white.opacity(0.14), in: Capsule())
             }
-            .padding(16)
-            .frame(maxWidth: 353)
-            .navCard(26)
+            .padding(14)
+            .rideGlass(RoundedRectangle(cornerRadius: 26, style: .continuous))
         case .rerouting:
             HStack(spacing: 10) {
                 ProgressView().tint(.white)
@@ -888,8 +1037,7 @@ struct RideNavView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
-            .background(CV.surface.opacity(0.94), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+            .rideGlass(Capsule())
         }
     }
 
@@ -940,327 +1088,6 @@ struct RideNavView: View {
         .navCard(26)
     }
 
-    // MARK: - Sheets
-
-    @ViewBuilder
-    private var sheets: some View {
-        switch panel {
-        case .none:
-            EmptyView()
-        case .addStop:
-            VStack { Spacer(); addStopSheet }
-                .ignoresSafeArea(edges: .bottom)
-                .transition(.move(edge: .bottom))
-        case .category(let kind):
-            VStack { Spacer(); categorySheet(kind) }
-                .ignoresSafeArea(edges: .bottom)
-                .transition(.move(edge: .bottom))
-        case .riders:
-            VStack { Spacer(); ridersSheet }
-                .ignoresSafeArea(edges: .bottom)
-                .transition(.move(edge: .bottom))
-        case .endRide:
-            EmptyView()
-        }
-    }
-
-    private var addStopSheet: some View {
-        VStack(spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.3))
-                .frame(width: 36, height: 5)
-                .padding(.top, 10)
-            HStack {
-                Text("Add a stop").cvText(22, .bold, inter: true)
-                Spacer()
-                Button { panel = .none } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(CV.text)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 20)
-            VStack(spacing: 10) {
-                ForEach(StopKind.allCases) { k in
-                    Button {
-                        poiResults = POIResults()
-                        panel = .category(k)
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: k.symbol)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(.black)
-                                .frame(width: 38, height: 38)
-                                .background(k.tint, in: Circle())
-                            Text(k.rawValue).cvText(16, .semibold, inter: true)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(CV.text.opacity(0.4))
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(height: 52)
-                        .background(Color.white.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 34)
-        }
-        .background(
-            UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                .fill(navPanel)
-                .overlay(UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                    .strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-                .shadow(color: .black.opacity(0.4), radius: 20, y: -4)
-        )
-    }
-
-    private func categorySheet(_ kind: StopKind) -> some View {
-        VStack(spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.3))
-                .frame(width: 36, height: 5)
-                .padding(.top, 10)
-            HStack(spacing: 10) {
-                Button { panel = .addStop } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(CV.text)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-                Text(kind.title).cvText(20, .bold, inter: true)
-                Spacer()
-                Button { panel = .none } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(CV.text)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 20)
-
-            ScrollView {
-                VStack(spacing: 10) {
-                    if poiResults.isLoading {
-                        ProgressView().tint(CV.accent).padding(.top, 30)
-                    } else if poiResults.results.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: kind.symbol)
-                                .font(.system(size: 24))
-                                .foregroundStyle(CV.text.opacity(0.4))
-                            Text("No \(kind.rawValue.lowercased()) places nearby")
-                                .cvText(14, .semibold, inter: true)
-                            Text("Try again in a moment.")
-                                .cvText(12, color: CV.text.opacity(0.5), inter: true)
-                        }
-                        .padding(.top, 24)
-                    } else {
-                        ForEach(poiResults.results, id: \.name) { p in
-                            Button {
-                                stop = (p, kind)
-                                session.addStop(p, kind: kind)
-                                alert = .stopAdded(p, kind)
-                                panel = .none
-                            } label: {
-                                HStack(alignment: .top, spacing: 14) {
-                                    Image(systemName: kind.symbol)
-                                        .font(.system(size: 17))
-                                        .foregroundStyle(.black)
-                                        .frame(width: 40, height: 40)
-                                        .background(kind.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(p.name)
-                                            .cvText(15, .bold, inter: true).lineLimit(1)
-                                        if !p.address.isEmpty {
-                                            Text(p.address)
-                                                .cvText(11, color: CV.text.opacity(0.45), inter: true)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    Spacer()
-                                    Image(systemName: "plus.circle.fill")
-                                        .font(.system(size: 22)).foregroundStyle(CV.accent)
-                                }
-                                .padding(14)
-                                .background(Color.white.opacity(0.06),
-                                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(.horizontal, 20)
-            }
-            .frame(maxHeight: 380)
-            .padding(.bottom, 34)
-        }
-        .background(
-            UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                .fill(navPanel)
-                .overlay(UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                    .strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-                .shadow(color: .black.opacity(0.4), radius: 20, y: -4)
-        )
-        .task {
-            if let center = locationService.currentLocation?.coordinate {
-                await poiResults.load(kind: kind, near: center)
-            }
-        }
-    }
-
-    private var ridersSheet: some View {
-        let rideRiders = currentRide?.riders ?? []
-        return VStack(spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.3))
-                .frame(width: 36, height: 5)
-                .padding(.top, 10)
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Convoy Riders").cvText(22, .bold, inter: true)
-                    Text("Riding together to \(destinationName)")
-                        .cvText(13, color: CV.text.opacity(0.55), inter: true)
-                    Label("Alerts when riders are more than \(Int(rally.profile.splitGap)) m apart",
-                          systemImage: "bell.badge")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Hue.honey)
-                        .padding(.top, 2)
-                }
-                Spacer()
-                Button { panel = .none } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(CV.text)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 20)
-
-            if rideRiders.isEmpty && liveLocationManager.otherRiders.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "person.crop.circle.badge.plus")
-                        .font(.system(size: 30))
-                        .foregroundStyle(CV.text.opacity(0.4))
-                    Text("No crew riding with you")
-                        .cvText(15, .semibold, inter: true)
-                    Text("Share the ride code to invite riders.")
-                        .cvText(13, color: CV.text.opacity(0.55), inter: true)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(28).padding(.bottom, 34)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(sortedRiders(rideRiders).enumerated()), id: \.element.id) { i, r in
-                        let isMe = r.id == app.backendUserId
-                        let live = liveLocationManager.otherRidersLocations[r.id]
-                        let fresh: LiveFreshness? = isMe ? .live : (live == nil ? nil : liveLocationManager.freshness(of: r.id))
-                        let status = rally.displayStatus[r.id]
-                        HStack(spacing: 14) {
-                            AvatarChip(data: r.avatarData, name: r.name, size: 44)
-                                .overlay(alignment: .bottomTrailing) {
-                                    if r.id == (currentRide?.organiserId) {
-                                        Image(systemName: "crown.fill").font(.system(size: 9, weight: .bold))
-                                            .foregroundStyle(CV.onAccent)
-                                            .frame(width: 18, height: 18)
-                                            .background(Hue.honey, in: Circle())
-                                            .overlay(Circle().strokeBorder(Color(hex: 0x17171A), lineWidth: 2))
-                                            .offset(x: 3, y: 3)
-                                    }
-                                }
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(r.name).cvText(16, .bold, inter: true).lineLimit(1)
-                                    if isMe {
-                                        Text("YOU").cvText(9, .bold, color: Hue.sage, inter: true)
-                                            .padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(Hue.sage.opacity(0.15), in: Capsule())
-                                    }
-                                }
-                                HStack(spacing: 6) {
-                                    RiderStatusCapsule(status: status, freshness: fresh)
-                                    if let live, fresh == .live, !isMe {
-                                        Text(riderMeta(live)).cvText(11, color: CV.text.opacity(0.55), inter: true).lineLimit(1)
-                                    } else if isMe {
-                                        Text(session.trackingStatus.label).cvText(11, color: CV.text.opacity(0.55), inter: true).lineLimit(1)
-                                    } else if let ago = liveLocationManager.secondsSinceHeard(r.id) {
-                                        Text("seen \(Int(ago / 60) > 0 ? "\(Int(ago / 60)) min" : "\(Int(ago)) s") ago")
-                                            .cvText(11, color: CV.text.opacity(0.45), inter: true)
-                                    } else {
-                                        Text("Not sharing yet").cvText(11, color: CV.text.opacity(0.45), inter: true)
-                                    }
-                                }
-                            }
-                            Spacer(minLength: 4)
-                            if let live, !isMe, fresh != .offline {
-                                Button {
-                                    panel = .none
-                                    focusOnRider(live)
-                                } label: {
-                                    Image(systemName: "location.fill").font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(Hue.periwinkle)
-                                        .frame(width: 36, height: 36)
-                                        .background(Hue.periwinkle.opacity(0.16), in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Show \(r.name) on the map")
-                            }
-                        }
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        if i < rideRiders.count - 1 {
-                            Rectangle().fill(Color.white.opacity(0.07))
-                                .frame(height: 1).padding(.leading, 78)
-                        }
-                    }
-                }
-                .padding(.bottom, 34)
-            }
-        }
-        .background(
-            UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                .fill(navPanel)
-                .overlay(UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
-                    .strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-                .shadow(color: .black.opacity(0.4), radius: 20, y: -4)
-        )
-    }
-
-    /// Me first, then riders who need attention (behind/ahead/apart), then by name.
-    private func sortedRiders(_ riders: [Rider]) -> [Rider] {
-        riders.filter { $0.status == .accepted }.sorted { a, b in
-            if a.id == app.backendUserId { return true }
-            if b.id == app.backendUserId { return false }
-            let sa = rally.displayStatus[a.id].map { !$0.isWithGroup } ?? false
-            let sb = rally.displayStatus[b.id].map { !$0.isWithGroup } ?? false
-            if sa != sb { return sa }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
-    }
-
-    private func riderMeta(_ live: RiderLiveLocation) -> String {
-        var parts = ["\(live.speedKmh) km/h"]
-        if let myLoc = locationService.currentLocation {
-            let d = myLoc.distance(from: CLLocation(latitude: live.latitude, longitude: live.longitude))
-            // Within both phones' GPS error the real distance can't be told: say "next to you".
-            let mine = max(0, myLoc.horizontalAccuracy), theirs = live.accuracy ?? 0
-            let noise = (mine * mine + theirs * theirs).squareRoot()
-            if d <= max(10, noise) { parts.append("next to you") }
-            else { parts.append(d < 1000 ? "≈ \(Int(d / 5) * 5) m away" : String(format: "≈ %.1f km away", d / 1000)) }
-        }
-        return parts.joined(separator: " · ")
-    }
-
     // MARK: - End ride
 
     /// The session knows the organiser from the server; fall back to the ride record.
@@ -1303,170 +1130,6 @@ struct RideNavView: View {
                 await session.leave()
             }
             if session.endError == nil { panel = .none }
-        }
-    }
-
-    // MARK: - Emergency Assistance (Honest & Safe)
-
-    @State private var copiedCoords = false
-    @State private var convoyAlert: ConvoyAlertState = .idle
-    enum ConvoyAlertState: Equatable { case idle, sending, sent, notOnRide, failed }
-
-    private func alertConvoy() {
-        guard convoyAlert != .sending else { return }
-        convoyAlert = .sending
-        let loc = locationService.currentLocation
-        Task {
-            do {
-                let notified = try await SupabaseManager.shared.raiseSOS(
-                    rideId: currentRide?.id, lat: loc?.coordinate.latitude, lon: loc?.coordinate.longitude,
-                    accuracy: loc.map { $0.horizontalAccuracy })
-                convoyAlert = notified ? .sent : .notOnRide
-                UINotificationFeedbackGenerator().notificationOccurred(notified ? .success : .warning)
-            } catch {
-                convoyAlert = .failed
-            }
-        }
-    }
-
-    private func startSOS() {
-        copiedCoords = false
-        convoyAlert = .idle
-        withAnimation { sos = .sending }
-    }
-
-    private var sosOverlay: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(hex: 0x8F1010), Color(hex: 0x4A0707), Color(hex: 0x1A0303)],
-                startPoint: .top, endPoint: .bottom
-            ).ignoresSafeArea()
-
-            VStack(spacing: 20) {
-                Spacer()
-
-                ZStack {
-                    Circle().fill(Color.white.opacity(0.06)).frame(width: 140, height: 140)
-                    Circle().fill(CV.danger).frame(width: 90, height: 90)
-                    Image(systemName: "phone.fill")
-                        .font(.system(size: 38, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-
-                VStack(spacing: 8) {
-                    Text("Emergency Assistance")
-                        .cvText(26, .bold, color: .white, inter: true)
-                    Text("Alert everyone on this ride with your location, or call emergency services.")
-                        .cvText(14, color: .white.opacity(0.8), lineHeight: 20, inter: true)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
-
-                // Current GPS Coordinates card for sharing with emergency responders
-                VStack(spacing: 6) {
-                    Text("YOUR CURRENT COORDINATES")
-                        .cvText(11, .semibold, color: .white.opacity(0.6), tracking: 0.6, inter: true)
-                    if let loc = locationService.currentLocation, loc.horizontalAccuracy >= 0 {
-                        let lat = loc.coordinate.latitude
-                        let lon = loc.coordinate.longitude
-                        let age = Date().timeIntervalSince(loc.timestamp)
-                        Text(String(format: "%.5f° N, %.5f° E", lat, lon))
-                            .cvText(16, .bold, color: .white, inter: true)
-                        if age > LocationService.staleFixThreshold {
-                            Text("Last known position \u{00B7} \(Int(age))s ago")
-                                .cvText(11, color: .white.opacity(0.65), inter: true)
-                        }
-                        Button {
-                            UIPasteboard.general.string = String(format: "%.5f, %.5f", lat, lon)
-                            copiedCoords = true
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: copiedCoords ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 13, weight: .bold))
-                                Text(copiedCoords ? "Coordinates Copied!" : "Copy Coordinates")
-                                    .cvText(13, .semibold, inter: true)
-                            }
-                            .foregroundStyle(copiedCoords ? CV.green : CV.text)
-                            .padding(.horizontal, 14)
-                            .frame(height: 32)
-                            .background(Color.white.opacity(0.12), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 4)
-                    } else {
-                        Text("Location unavailable")
-                            .cvText(16, .bold, color: .white, inter: true)
-                        Text("Turn on location access, or move to open sky and try again.")
-                            .cvText(11, color: .white.opacity(0.65), inter: true)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .padding(.vertical, 14)
-                .frame(maxWidth: .infinity)
-                .background(Color.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, 24)
-
-                Spacer()
-
-                VStack(spacing: 12) {
-                    // Convoy SOS: critical push to every rider on this ride.
-                    Button { alertConvoy() } label: {
-                        HStack(spacing: 10) {
-                            switch convoyAlert {
-                            case .sending: ProgressView().tint(CV.onAccent)
-                            case .sent: Image(systemName: "checkmark.circle.fill")
-                            default: Image(systemName: "dot.radiowaves.left.and.right")
-                            }
-                            Text({
-                                switch convoyAlert {
-                                case .idle: return "Alert my convoy"
-                                case .sending: return "Alerting your convoy…"
-                                case .sent: return "Convoy alerted"
-                                case .notOnRide: return "Not on a shared ride"
-                                case .failed: return "Couldn't send — tap to retry"
-                                }
-                            }())
-                        }
-                        .cvText(17, .bold, color: CV.onAccent, inter: true)
-                        .foregroundStyle(CV.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(convoyAlert == .sending || convoyAlert == .sent)
-
-                    // Direct Phone Call to Emergency Services (112)
-                    Button {
-                        if let url = URL(string: "tel://112"), UIApplication.shared.canOpenURL(url) {
-                            UIApplication.shared.open(url)
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "phone.fill")
-                            Text("Call Emergency (112)")
-                        }
-                        .cvText(17, .bold, color: .white, inter: true)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(CV.danger, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation { sos = .off }
-                    } label: {
-                        Text("Dismiss")
-                            .cvText(16, .semibold, color: .white.opacity(0.7), inter: true)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 36)
-            }
         }
     }
 }
@@ -1562,96 +1225,3 @@ struct RideStartingView: View {
     }
 }
 
-// MARK: - RideCompleteView
-
-struct RideCompleteView: View {
-    @Environment(AppState.self) private var app
-
-    var body: some View {
-        let dest = app.upcomingRide?.place ?? app.draft.to
-        DesignCanvas(background: ScreenBackground()) {
-            Circle().fill(
-                RadialGradient(colors: [CV.accent.opacity(0.16), .clear],
-                               center: .center, startRadius: 0, endRadius: 200)
-            )
-            .frame(width: 400, height: 400)
-            .at(-3, 50)
-
-            ZStack {
-                Circle().fill(CV.warning.opacity(0.18)).frame(width: 180, height: 180)
-                Circle().fill(CV.warning.opacity(0.3)).frame(width: 144, height: 144)
-                Circle()
-                    .fill(LinearGradient(colors: [Color(hex: 0xFFD27A), Color(hex: 0xF29A2E)],
-                                         startPoint: .top, endPoint: .bottom))
-                    .frame(width: 112, height: 112)
-                Image(systemName: "flag.checkered")
-                    .font(.system(size: 44, weight: .regular))
-                    .foregroundStyle(Color(hex: 0x3B2300))
-            }
-            .frame(width: 393).at(0, 107)
-
-            Text("Destination Reached")
-                .cvText(34, .bold, color: CV.text, tracking: -0.6, inter: true)
-                .frame(width: 393).at(0, 312)
-            Text("\(dest.isEmpty ? "Destination" : dest) · Arrived")
-                .cvText(15, color: CV.text.opacity(0.6), inter: true)
-                .frame(width: 393).at(0, 358)
-
-            VStack(spacing: 0) {
-                let km = RideRecorder.shared.liveDistanceM / 1000
-                let recording = RideRecorder.shared.isRecording
-                row("point.topleft.down.to.point.bottomright.curvepath", CV.accent,
-                    "Route Completed", "You arrived at \(dest.isEmpty ? "your destination" : dest)")
-                sep
-                row(recording && km >= 0.1 ? "location.fill" : "location.slash", recording && km >= 0.1 ? CV.green : CV.muted,
-                    recording && km >= 0.1 ? "\(RideFormat.km(km)) km recorded" : "No GPS distance recorded",
-                    recording && km >= 0.1 ? "Measured from your GPS track" : "This ride won't add to your stats")
-                sep
-                row("sparkles", amberC,
-                    "Ride Summary", "See your time, speed and rider score")
-            }
-            .frame(width: 353)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
-            .at(20, 404)
-
-            PrimaryButton(title: "See ride summary") {
-                if let r = app.upcomingRide {
-                    let isOrganiser = r.organiser == "you" || r.organiser.lowercased() == app.displayName.lowercased()
-                    Task {
-                        await app.completeRide(id: r.id, isGroupClosure: isOrganiser)
-                    }
-                } else {
-                    app.pop()
-                }
-            }
-            .frame(width: 353)
-            .at(20, 750)
-        }
-        .navigationBarBackButtonHidden()
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private var sep: some View {
-        Rectangle().fill(Color.white.opacity(0.07))
-            .frame(height: 1).padding(.leading, 70)
-    }
-
-    private func row(_ icon: String, _ c: Color, _ t: String, _ s: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 17))
-                .foregroundStyle(c)
-                .frame(width: 40, height: 40)
-                .background(c.opacity(0.2), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(t).cvText(15, .bold, inter: true)
-                Text(s).cvText(12, color: CV.text.opacity(0.55), inter: true)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 64)
-    }
-}

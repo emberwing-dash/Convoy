@@ -288,6 +288,21 @@ final class StorageService {
         }
     }
 
+    /// Account switch / sign-out: removes everything that belongs to one rider (rides, crews,
+    /// saved routes and places, fill-ups and cached social lists). The profile row is handled separately.
+    func clearAccountData() {
+        if let context {
+            try? context.delete(model: PersistedRideEntity.self)
+            try? context.delete(model: CrewEntity.self)
+            try? context.delete(model: SavedRouteEntity.self)
+            try? context.delete(model: FillUpEntity.self)
+            try? context.save()
+        }
+        for key in ["cached_notifications", "cached_ride_join_requests", "cached_friends", "ride.startAnnounced", "activeRideID"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
     // MARK: - Rides
     func loadActiveRides() -> [PersistedRideEntity] {
         guard let context else { return [] }

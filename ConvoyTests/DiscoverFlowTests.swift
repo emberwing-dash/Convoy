@@ -118,7 +118,7 @@ import MapKit
         let bengaluru = DiscoveryOrigin(name: "Bengaluru, Karnataka", coord: Coord(lat: 12.9716, lon: 77.5946))
 
         let repo = MockDiscoverRepository()
-        let routing = MockRoutingProvider()
+        let routing = RegionalRoutingProvider()
 
         let places = repo.placesList
 

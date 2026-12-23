@@ -26,6 +26,7 @@ final class NotificationService {
     /// Posts a local notification now. Pass a fixed `id` to replace an earlier one instead of stacking.
     func post(_ kind: ConvoyNotificationKind, id: String? = nil) async {
         if kind.isNavigation, !NotificationPrefsStore.shared.navigationAlerts { return }
+        if !kind.isNavigation, !(NotificationPrefsStore.shared.prefs?.rides ?? true) { return }
         let content = UNMutableNotificationContent()
         content.title = kind.title
         content.body = kind.body
@@ -33,7 +34,8 @@ final class NotificationService {
         content.threadIdentifier = kind.kind
         content.interruptionLevel = kind.isNavigation ? .timeSensitive : .active
         content.userInfo = ["kind": kind.kind]
-        let request = UNNotificationRequest(identifier: id ?? "\(kind.kind)_\(UUID().uuidString)", content: content, trigger: nil)
+        let identifier = id ?? kind.defaultIdentifier
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         try? await center.add(request)
     }
 
@@ -88,6 +90,10 @@ enum ConvoyNotificationKind: Hashable, Sendable {
     case riderArrived(name: String)
     case riderLeft(name: String)
     case trackingProblem(message: String)
+    case meetupArrived(name: String, meetupName: String)
+    case meetupDelayed(names: [String], meetupName: String)
+    case returnHomeSuggestion(destinationName: String)
+    case returnHomeReached(name: String)
 
     var kind: String {
         switch self {
@@ -100,9 +106,36 @@ enum ConvoyNotificationKind: Hashable, Sendable {
         case .riderArrived: return "ride_rider_arrived"
         case .riderLeft: return "ride_rider_left"
         case .trackingProblem: return "ride_tracking_problem"
+        case .meetupArrived: return "meetup_rider_arrived"
+        case .meetupDelayed: return "meetup_riders_delayed"
+        case .returnHomeSuggestion: return "return_home_suggestion"
+        case .returnHomeReached: return "return_home_reached"
         }
     }
-    var isNavigation: Bool { true }
+
+    var isNavigation: Bool {
+        switch self {
+        case .meetupArrived, .meetupDelayed, .returnHomeReached: return false
+        default: return true
+        }
+    }
+
+    /// Stable identifier for deduplication when a caller doesn't pass an explicit id.
+    var defaultIdentifier: String {
+        switch self {
+        case .rallyAhead: return "rally_me"
+        case .rallyBehind: return "rally_me"
+        case .rallyApart: return "rally_me"
+        case .rallyOrganiser: return "rally_organiser"
+        case .rideEnded: return "ride_session_ended"
+        case .trackingProblem: return "ride_tracking_problem"
+        case .meetupArrived(let name, _): return "meetup_arrived_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))"
+        case .meetupDelayed: return "meetup_delayed"
+        case .returnHomeSuggestion: return "return_home_suggestion"
+        case .returnHomeReached(let name): return "return_reached_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))"
+        default: return "\(kind)_\(UUID().uuidString)"
+        }
+    }
 
     private static func gap(_ m: Int) -> String {
         m < 1000 ? "\(max(10, m / 10 * 10)) m" : String(format: "%.1f km", Double(m) / 1000)
@@ -110,24 +143,29 @@ enum ConvoyNotificationKind: Hashable, Sendable {
 
     var title: String {
         switch self {
-        case .rallyAhead: return "Slow down — you're ahead of the group"
-        case .rallyBehind: return "Catch up — you've fallen behind"
+        case .rallyAhead: return "You're ahead of the group"
+        case .rallyBehind: return "You're behind the group"
         case .rallyApart: return "You've split from the group"
         case .rallyOrganiser(let names, let behind, _):
             if names.count > 1 { return "\(names.count) riders are \(behind ? "behind" : "away from the group")" }
-            return "\(names.first ?? "A rider") is \(behind ? "falling behind" : "ahead of the group")"
+            return "\(names.first ?? "A rider") is \(behind ? "behind" : "away from the group")"
         case .stopAdded(let by, _, let kind): return "\(by) added a \(kind.lowercased()) stop"
         case .rideEnded(let by, _): return "\(by) ended the ride"
         case .riderArrived(let name): return "\(name) has arrived"
         case .riderLeft(let name): return "\(name) left the ride"
         case .trackingProblem: return "Your location isn't being shared"
+        case .meetupArrived(let name, _): return "\(name) arrived at the meetup"
+        case .meetupDelayed(let names, _):
+            return names.count == 1 ? "\(names[0]) may be delayed" : "\(names.count) riders haven't arrived yet"
+        case .returnHomeSuggestion: return "Looks like you're near home"
+        case .returnHomeReached(let name): return "\(name) reached home safely"
         }
     }
 
     var body: String {
         switch self {
-        case .rallyAhead(let m): return "You're \(Self.gap(m)) ahead of the group. Ease off so everyone can regroup."
-        case .rallyBehind(let m): return "You're \(Self.gap(m)) behind the group. Close the gap when it's safe."
+        case .rallyAhead(let m): return "You're \(Self.gap(m)) ahead. Ease off when it's safe so everyone can regroup."
+        case .rallyBehind(let m): return "You're \(Self.gap(m)) behind. No rush, ride at your own pace."
         case .rallyApart(let m): return "You're \(Self.gap(m)) from the group. Check the route when it's safe."
         case .rallyOrganiser(let names, let behind, let m):
             let who = names.count > 1 ? names.joined(separator: ", ") : (names.first ?? "A rider")
@@ -138,6 +176,12 @@ enum ConvoyNotificationKind: Hashable, Sendable {
         case .riderArrived: return "They reached the destination."
         case .riderLeft: return "They stopped sharing their location for this ride."
         case .trackingProblem(let message): return message
+        case .meetupArrived(_, let meetupName): return "They reached \(meetupName). Tap to check meetup readiness."
+        case .meetupDelayed(let names, let meetupName):
+            return "\(names.joined(separator: ", ")) hasn't arrived at \(meetupName) yet."
+        case .returnHomeSuggestion(let destinationName):
+            return "You're close to \(destinationName). Tap to confirm you've reached home safely."
+        case .returnHomeReached: return "They confirmed reaching home safely."
         }
     }
 }
@@ -177,6 +221,14 @@ final class PushNotificationManager: NSObject {
             UIApplication.shared.registerForRemoteNotifications()
         default:
             break
+        }
+    }
+
+    /// Refreshes the APNs token only when the rider already allowed notifications. Never prompts.
+    func registerIfAuthorized() async {
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        if [.authorized, .provisional, .ephemeral].contains(status) {
+            UIApplication.shared.registerForRemoteNotifications()
         }
     }
 
@@ -220,7 +272,7 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
         let kind = info["kind"] as? String ?? ""
         Task { @MainActor in
             // A server event arrived while the app is open: refresh the in-app list right away.
-            if !kind.hasPrefix("rally"), !kind.hasPrefix("ride_"), kind != "ride_reminder" {
+            if !kind.hasPrefix("rally"), !kind.hasPrefix("ride_"), !kind.hasPrefix("meetup_"), !kind.hasPrefix("return_"), kind != "ride_reminder" {
                 await AppStateResolver.shared.current?.refreshNotifications(force: true)
             }
         }

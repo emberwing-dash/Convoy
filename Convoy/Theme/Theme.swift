@@ -193,8 +193,12 @@ extension View {
     @ViewBuilder
     func liquidGlass<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = true) -> some View {
         if #available(iOS 26.0, *) {
+            // Never `.interactive()`: on iOS 26 interactive glass inside a Button label takes the touch
+            // itself, so the Button's action never runs (Back buttons did nothing). The Button's own
+            // press style gives the feedback instead. `interactive` is kept so call sites still compile.
             let g: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
-            self.glassEffect(interactive ? g.interactive() : g, in: shape)
+            self.glassEffect(g, in: shape)
+                .contentShape(shape)
         } else {
             self.background(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.ultraThinMaterial), in: shape)
                 .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 1))

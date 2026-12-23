@@ -26,7 +26,7 @@ struct Coord: Hashable, Sendable {
 }
 
 /// A real navigation maneuver step extracted from Apple MapKit (MKRoute.Step).
-struct NavStep: Identifiable, Hashable, Sendable {
+struct NavStep: Identifiable, Hashable, Codable, Sendable {
     var id = UUID()
     var instructions: String
     var notice: String? = nil

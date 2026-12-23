@@ -13,7 +13,7 @@ struct ShareCardView: View {
         Group {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("shareStudio") {
-                ShareStudioView(data: .demo) { app.pop() }
+                RideShareStudio(data: .demo) { app.pop() }
             } else { content }
             #else
             content
@@ -29,8 +29,8 @@ struct ShareCardView: View {
             if let log = latest {
                 let logs = RideRecorder.shared.logs.sorted { $0.startedAt < $1.startedAt }
                 let number = (logs.firstIndex { $0.id == log.id } ?? logs.count) + 1
-                ShareStudioView(data: RideCardData(log: log, rideNumber: number, riderName: app.displayName,
-                                                   riderAvatar: app.avatarImageData), log: log) { app.pop() }
+                RideShareStudio(data: RideCardData(log: log, rideNumber: number, riderName: app.displayName,
+                                                   riderAvatar: app.avatarImageData), log: log, rideId: log.rideId) { app.pop() }
             } else {
                 ZStack(alignment: .topLeading) {
                     ScreenBackground()

@@ -31,6 +31,34 @@ enum RideHUD {
     }
 }
 
+extension View {
+    /// Glass for anything that floats over the ride map. Darker than plain glass, so white text
+    /// stays readable over a bright map in the sun; solid when the rider asked for less transparency.
+    func rideGlass<S: Shape>(_ shape: S) -> some View { modifier(RideGlass(shape: shape)) }
+}
+
+private struct RideGlass<S: Shape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var solid
+
+    func body(content: Content) -> some View {
+        Group {
+            if solid {
+                content.background(RideHUD.panel, in: shape)
+            } else if #available(iOS 26.0, *) {
+                content.glassEffect(.regular.tint(.black.opacity(0.55)), in: shape)
+            } else {
+                content
+                    .background(.black.opacity(0.45), in: shape)
+                    .background(.ultraThinMaterial, in: shape)
+                    .overlay(shape.stroke(.white.opacity(0.16), lineWidth: 1))
+            }
+        }
+        .contentShape(shape)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 struct RideStat: Hashable {
     var value: String
     var label: String
@@ -80,8 +108,7 @@ struct RideBottomBar: View {
             .accessibilityLabel("Ride options")
         }
         .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 10)
-        .background(RideHUD.panel.opacity(0.9), in: Capsule())
-        .liquidGlass(Capsule(), interactive: false)
+        .rideGlass(Capsule())
         .gesture(DragGesture(minimumDistance: 20).onEnded { if $0.translation.height < -30 { onMenu() } })
         .padding(.horizontal, 12).padding(.bottom, 4)
     }
@@ -122,8 +149,7 @@ struct RideSideButtonFace: View {
     var body: some View {
         Image(systemName: symbol).font(.system(size: 20, weight: .semibold)).foregroundStyle(tint)
             .frame(width: 56, height: 56)
-            .background(RideHUD.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+            .rideGlass(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 

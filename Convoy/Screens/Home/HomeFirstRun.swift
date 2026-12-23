@@ -4,125 +4,149 @@ import SwiftUI
 
 // MARK: - Empty next ride
 
-/// Where the next ride's card will sit. Same shape and countdown as `HeroRideCard`, drawn as an
-/// open route waiting for a destination. Tapping it starts planning.
+/// Where the next ride's card sits before anything is planned: Ellis riding along a road at
+/// dusk. The scene is drawn in code; only Ellis and the bike are artwork. The road's centre
+/// line scrolls so it reads as motion (still when Reduce Motion is on).
 struct EmptyNextRideCard: View {
     var onPlan: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var bob = false
 
-    private let height: CGFloat = 340
-    private let radius: CGFloat = 30
+    private let height: CGFloat = 268
+    private let radius: CGFloat = 28
+    private static let ink = Color(hex: 0x1A120C)
 
     var body: some View {
-        Button(action: onPlan) {
-            ZStack(alignment: .bottom) {
-                // Night-map backdrop: graphite with a warm glow where the route ends.
-                ZStack {
-                    Color(hex: 0x141416)
-                    RadialGradient(colors: [PX.deep.opacity(0.28), .clear],
-                                   center: UnitPoint(x: 0.8, y: 0.22), startRadius: 0, endRadius: 260)
-                    RadialGradient(colors: [Color.white.opacity(0.05), .clear],
-                                   center: UnitPoint(x: 0.15, y: 0.6), startRadius: 0, endRadius: 200)
-                    OpenRouteArt().padding(.horizontal, 26).padding(.top, 54).padding(.bottom, 150)
-                }
+        ZStack(alignment: .topLeading) {
+            DuskScene()
 
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle().fill(Color.white.opacity(0.5)).frame(width: 6, height: 6)
-                            Text("Nothing planned").cvText(12, .semibold, color: .white.opacity(0.85), inter: true)
-                        }
-                        .padding(.horizontal, 11).frame(height: 28)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        Spacer()
+            // Ellis, wheels on the road.
+            Image("ellis_rider")
+                .resizable().scaledToFit()
+                .frame(width: 214)
+                .offset(y: bob ? -1.5 : 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, -6).padding(.bottom, 20)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Circle().fill(PX.accent).frame(width: 6, height: 6)
+                    Text("Nothing planned").cvText(12, .semibold, color: .white.opacity(0.9), inter: true)
+                }
+                .padding(.horizontal, 11).frame(height: 28)
+                .background(Color.black.opacity(0.28), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+
+                Text("Plan your\nnext ride")
+                    .cvText(30, .bold, color: .white, tracking: -0.8, lineHeight: 33, inter: true)
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                    .padding(.top, 14)
+
+                Spacer(minLength: 0)
+
+                Button(action: onPlan) {
+                    HStack(spacing: 8) {
+                        Text("Plan ride").cvText(16, .semibold, color: Self.ink, inter: true)
+                        Image(systemName: "arrow.right").font(.system(size: 14, weight: .bold))
                     }
-                    Spacer(minLength: 0)
-
-                    HStack(alignment: .bottom) {
-                        Text("Where to next?")
-                            .cvText(30, .bold, color: .white, tracking: -0.8, inter: true)
-                        Spacer(minLength: 8)
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(CV.onAccent)
-                            .frame(width: 40, height: 40)
-                            .background(Color.white, in: Circle())
-                    }
-
-                    countdown.padding(.top, 14)
+                    .foregroundStyle(Self.ink)
+                    .padding(.horizontal, 22).frame(height: 48)
+                    .background(PX.accent, in: Capsule())
+                    .shadow(color: PX.accent.opacity(0.35), radius: 12, y: 4)
                 }
-                .padding(16)
+                .buttonStyle(PressScale())
+                .padding(.bottom, 10)
             }
-            .frame(height: height)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-            .shadow(color: .black.opacity(0.35), radius: 24, y: 14)
-            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .environment(\.colorScheme, .dark)
+            .padding(20)
         }
-        .buttonStyle(PressScale())
-        .accessibilityLabel("No ride planned. Plan a ride")
-    }
-
-    /// The countdown panel from the ride card, waiting for a date.
-    private var countdown: some View {
-        HStack(spacing: 0) {
-            ForEach(["days", "hrs", "min", "sec"], id: \.self) { unit in
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("--").cvText(26, .bold, color: .white.opacity(0.28), tracking: -0.6, inter: true).monospacedDigit()
-                    Text(unit).cvText(11, .medium, color: .white.opacity(0.35), inter: true)
-                }
-                .frame(maxWidth: .infinity)
-            }
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+        .environment(\.colorScheme, .dark)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) { bob = true }
         }
-        .padding(.horizontal, 14).frame(height: 58)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
     }
 }
 
-/// A winding dashed road from a start dot to an empty destination pin; the dashes drift slowly.
-private struct OpenRouteArt: View {
+/// Dusk backdrop: warm sky, a large low sun, two mountain ridges with pines, and a road along
+/// the bottom whose centre line scrolls toward the rider.
+private struct DuskScene: View {
     @State private var phase: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { g in
             let w = g.size.width, h = g.size.height
-            let start = CGPoint(x: w * 0.06, y: h * 0.86)
-            let end = CGPoint(x: w * 0.9, y: h * 0.12)
-            let road = Path { p in
-                p.move(to: start)
-                p.addCurve(to: CGPoint(x: w * 0.48, y: h * 0.52),
-                           control1: CGPoint(x: w * 0.3, y: h * 1.02), control2: CGPoint(x: w * 0.2, y: h * 0.42))
-                p.addCurve(to: end,
-                           control1: CGPoint(x: w * 0.74, y: h * 0.62), control2: CGPoint(x: w * 0.66, y: h * 0.06))
-            }
-            ZStack {
-                road.stroke(Color.white.opacity(0.06), style: StrokeStyle(lineWidth: 14, lineCap: .round))
-                road.stroke(LinearGradient(colors: [Color.white.opacity(0.55), PX.accent.opacity(0.9)],
-                                           startPoint: .bottomLeading, endPoint: .topTrailing),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [7, 8], dashPhase: phase))
-                // Start
-                Circle().fill(Color.white).frame(width: 12, height: 12)
-                    .overlay(Circle().strokeBorder(Color.black.opacity(0.4), lineWidth: 2))
-                    .background(Circle().fill(Color.white.opacity(0.15)).frame(width: 28, height: 28))
-                    .position(start)
-                // Destination, still empty
-                ZStack {
-                    Circle().fill(Color(hex: 0x2A1D18)).frame(width: 56, height: 56)
-                    Circle().fill(PX.accent.opacity(0.18)).frame(width: 56, height: 56)
-                    Circle().strokeBorder(PX.accent.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [3, 4])).frame(width: 34, height: 34)
-                    Image(systemName: "questionmark").font(.system(size: 14, weight: .bold)).foregroundStyle(PX.accent)
+            let roadTop = h * 0.8
+            ZStack(alignment: .topLeading) {
+                LinearGradient(colors: [Color(hex: 0x1C1416), Color(hex: 0x3A2420), Color(hex: 0x6B3A24)],
+                               startPoint: .top, endPoint: .bottom)
+                // Faint stars in the upper sky.
+                ForEach(0..<14, id: \.self) { i in
+                    Circle().fill(Color.white.opacity(i % 3 == 0 ? 0.5 : 0.25))
+                        .frame(width: i % 4 == 0 ? 2 : 1.4, height: i % 4 == 0 ? 2 : 1.4)
+                        .position(x: w * (0.08 + CGFloat((i * 37) % 90) / 100), y: h * (0.06 + CGFloat((i * 23) % 30) / 100))
                 }
-                .position(end)
+                // Sun with a soft halo, setting behind the ridges.
+                Circle().fill(Color(hex: 0xF08A3C).opacity(0.22)).frame(width: w * 0.62).blur(radius: 30)
+                    .position(x: w * 0.6, y: h * 0.47)
+                Circle()
+                    .fill(LinearGradient(colors: [Color(hex: 0xFFC27A), Color(hex: 0xE9783A)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: w * 0.36, height: w * 0.36)
+                    .position(x: w * 0.6, y: h * 0.47)
+                Ridge(points: [0.62, 0.5, 0.58, 0.44, 0.56, 0.42, 0.52, 0.47, 0.55])
+                    .fill(Color(hex: 0x4A2C22))
+                Ridge(points: [0.74, 0.66, 0.72, 0.62, 0.7, 0.64, 0.6, 0.66, 0.64])
+                    .fill(Color(hex: 0x2A1A15))
+                Pines().fill(Color(hex: 0x21140F)).frame(width: w * 0.2, height: h * 0.22)
+                    .position(x: w * 0.12, y: h * 0.7)
+                Pines().fill(Color(hex: 0x21140F)).frame(width: w * 0.16, height: h * 0.18)
+                    .position(x: w * 0.94, y: h * 0.72)
+
+                // Road.
+                Rectangle().fill(Color(hex: 0x140E0C)).frame(width: w, height: h - roadTop).offset(y: roadTop)
+                Rectangle().fill(Color.white.opacity(0.08)).frame(width: w, height: 1).offset(y: roadTop)
+                Path { p in p.move(to: CGPoint(x: -40, y: roadTop + (h - roadTop) * 0.55)); p.addLine(to: CGPoint(x: w + 40, y: roadTop + (h - roadTop) * 0.55)) }
+                    .stroke(PX.accent.opacity(0.55), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [16, 14], dashPhase: phase))
             }
         }
         .onAppear {
             guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 6).repeatForever(autoreverses: false)) { phase = -150 }
+            withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) { phase = 30 }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// A mountain ridge through evenly spaced heights (fractions of the height), filled to the bottom.
+private struct Ridge: Shape {
+    let points: [CGFloat]
+    func path(in r: CGRect) -> Path {
+        Path { p in
+            let step = r.width / CGFloat(points.count - 1)
+            p.move(to: CGPoint(x: 0, y: r.maxY))
+            for (i, y) in points.enumerated() { p.addLine(to: CGPoint(x: CGFloat(i) * step, y: r.height * y)) }
+            p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            p.closeSubpath()
+        }
+    }
+}
+
+/// Three pine-tree silhouettes.
+private struct Pines: Shape {
+    func path(in r: CGRect) -> Path {
+        Path { p in
+            for (x, s) in [(0.2, 0.7), (0.5, 1.0), (0.8, 0.8)] as [(CGFloat, CGFloat)] {
+                let cx = r.width * x, top = r.height * (1 - s), half = r.width * 0.13 * s
+                p.move(to: CGPoint(x: cx, y: top))
+                p.addLine(to: CGPoint(x: cx + half, y: r.maxY))
+                p.addLine(to: CGPoint(x: cx - half, y: r.maxY))
+                p.closeSubpath()
+            }
+        }
     }
 }
 

@@ -1,22 +1,23 @@
 // RallyCoordinator.swift — keeps the convoy together.
 //
-// Algorithm v2 ("gap chain", see docs/group-ride/ARCHITECTURE_AND_PLAN.md §3): riders are ordered by
-// distance along the planned route; wherever the gap between two consecutive riders is larger than
-// the split gap, the convoy is split into groups. The largest group (tie → the organiser's, then the
-// front-most) is the main group; riders in a group behind it are "behind", in front "ahead", and a
-// rider far to the side of everyone (parallel road) is "apart".
+// Riders are ordered by distance along the planned route; wherever two neighbours are further apart than
+// the split gap, the convoy is in groups ("gap chain", docs/group-ride/ARCHITECTURE_AND_PLAN.md §3). The
+// largest group (tie → the organiser's, then the front-most) is the main group. Nobody assumes the organiser
+// rides in front. SeparationEngine turns those observations into calm levels and rare alerts.
 //
 // Every phone runs the same maths on the same shared positions:
-//   • the rider concerned is told (banner + voice + time-sensitive notification),
-//   • the organiser is told who has dropped back,
-//   • everyone sees each rider's status in the Riders panel and on the map.
+//   • the rider concerned is told, and the organiser is told who has dropped away (nobody else is alerted);
+//   • everyone sees each rider's level in the Convoy Riders sheet and on the map.
+// How it is told depends on what the rider is doing: one quiet banner (and at most one haptic) while the ride
+// map is open, one notification when it isn't. Never both. Speech only if the rider asked for it.
 //
-// Profiles: `.testing` (15 m — two phones a few metres apart) and `.road` (800 m). Release builds are
-// always `.road`. Debug builds remember the choice in a hidden developer setting (default `.testing`).
+// Distances follow the group's speed (SeparationConfig.adapted); `app_config.separation` can tune them
+// without an app release. An alert waits while a turn is close, so it never competes with the next instruction.
 // `PackGeometry.analyze` (v1 circle) is kept for reference and its tests.
 import Foundation
 import CoreLocation
 import SwiftUI
+import UserNotifications
 
 // MARK: - Pure geometry (unit-tested)
 
@@ -291,40 +292,17 @@ final class RallyCoordinator {
 
     // MARK: Configuration
 
-    enum RallyProfile: String, CaseIterable {
-        case testing, road
+    /// Fixes worse than this are ignored (m); smaller errors are allowed for (noiseFactor).
+    private static let maxAccuracy = 150.0
+    /// How much of the two riders' combined GPS error is discounted from a gap.
+    private static let noiseFactor = 0.7
 
-        #if DEBUG
-        private static let key = "rally.profile.debug"
-        /// Debug builds: hidden developer setting (long-press the TEST chip on the map). Default: testing.
-        static var active: RallyProfile {
-            get { UserDefaults.standard.string(forKey: key).flatMap(RallyProfile.init(rawValue:)) ?? .testing }
-            set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
-        }
-        #else
-        static let active: RallyProfile = .road
-        #endif
-
-        //                                              testing   road
-        var splitGap: Double             { pick(25,      800) }   // neighbours further apart than this = split (m)
-        var rejoinMargin: Double         { pick(5,       150) }   // must be this much closer to count as rejoined (m)
-        var sustain: TimeInterval        { pick(3,       15) }    // apart this long before the first alert (s)
-        var rearm: TimeInterval          { pick(5,       20) }    // together this long before a new split can alert (s)
-        var repeatCooldown: TimeInterval { pick(45,      300) }   // repeat while still apart at most this often (s)
-        var minimumGap: TimeInterval     { pick(10,      60) }    // never alert about the same rider more often (s)
-        var tick: TimeInterval           { pick(2,       4) }     // recompute interval (s)
-        var maxAccuracy: Double          { pick(100,     150) }   // ignore fixes worse than this (m); smaller errors are allowed for (noiseFactor)
-        /// How much of the two riders' combined GPS error is discounted from a gap.
-        var noiseFactor: Double          { 0.7 }
-
-        var label: String { self == .testing ? "TEST \(Int(splitGap)) m" : "Road \(Int(splitGap)) m" }
-        private func pick<T>(_ testing: T, _ road: T) -> T { self == .testing ? testing : road }
+    /// `app_config.separation` (metres and seconds), cached for offline starts. Empty = built-in values.
+    static var remoteTuning: [String: Double] {
+        get { UserDefaults.standard.dictionary(forKey: "rally.tuning") as? [String: Double] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "rally.tuning") }
     }
 
-    /// Observable copy of the active profile, so the chip and Riders panel update when another
-    /// phone changes it.
-    private(set) var currentProfile: RallyProfile = RallyProfile.active
-    var profile: RallyProfile { currentProfile }
     /// Positions older than this are ignored (same window as "Offline" on the map).
     let staleAfter: TimeInterval = LiveFreshness.offlineAfter
 
@@ -335,26 +313,20 @@ final class RallyCoordinator {
     private(set) var lastResult: PackChainResult?
     /// Status shown for every rider (with hysteresis, so it doesn't flicker).
     private(set) var displayStatus: [UUID: PackStatus] = [:]
+    /// Separation level, gap and duration per rider, for the Convoy Riders sheet.
+    private(set) var separation: [UUID: SeparationEngine.State] = [:]
 
     enum Direction: Hashable, Sendable { case ahead, behind, apart }
 
     struct RallyWarning: Identifiable, Hashable {
         enum Audience: Hashable { case me, organiser(names: [String]) }
+        /// Who it is about.
+        let riders: Set<UUID>
         let id = UUID()
         let direction: Direction
         let audience: Audience
         let gapMeters: Double
         let firedAt: Date
-    }
-
-    /// Alert state per rider (me, and — on the organiser's phone — everyone else).
-    private struct Track {
-        var apartSince: Date?
-        var direction: Direction?
-        var togetherSince: Date?
-        var armed = true
-        var lastAlert: Date = .distantPast
-        var shownApart = false
     }
 
     // MARK: Internal state
@@ -364,7 +336,19 @@ final class RallyCoordinator {
     private var organiserId: UUID?
     private var tickTask: Task<Void, Never>?
     private var bannerTask: Task<Void, Never>?
-    private var tracks: [UUID: Track] = [:]
+    private var engine = SeparationEngine()
+    private var pace = GroupPace()
+    private var bundler = AlertBundler()
+    /// An alert that came up just before a turn.
+    private var held: (warning: RallyWarning, speech: String)?
+    /// Set by the ride map: the rider is about to turn and needs the instruction, not news.
+    var turnIsClose = false {
+        didSet {
+            guard oldValue, !turnIsClose, let h = held else { return }
+            held = nil
+            if isStillApart(h.warning.riders), ActiveRideSession.shared.isNavVisible { show(h.warning, speech: h.speech) }
+        }
+    }
     private var smoothed: [UUID: Coord] = [:]
     private var route: [Coord] = []
     private var cumulative: [Double] = []
@@ -372,6 +356,12 @@ final class RallyCoordinator {
     // MARK: Lifecycle
 
     func start(app: AppState, rideId: UUID) {
+        // Separation monitoring runs ONLY during the active group ride — never during meetup,
+        // return-home travel, or after completion.
+        if let snap = RideLifecycleManager.shared.snapshot, snap.rideId == rideId, snap.phase != .active {
+            stop()
+            return
+        }
         if self.rideId == rideId, tickTask != nil { return }
         stop()
         self.app = app
@@ -379,8 +369,7 @@ final class RallyCoordinator {
         loadRoute()
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                let interval = self?.profile.tick ?? 4
-                try? await Task.sleep(for: .seconds(interval))
+                try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
                 self?.tick()
             }
@@ -391,24 +380,24 @@ final class RallyCoordinator {
         tickTask?.cancel(); tickTask = nil
         bannerTask?.cancel(); bannerTask = nil
         rideId = nil; app = nil; organiserId = nil
-        activeBanner = nil; lastResult = nil; displayStatus = [:]
-        tracks = [:]; smoothed = [:]; route = []; cumulative = []
-    }
-
-    /// Switches the profile (Debug builds only) and starts the hysteresis fresh.
-    func setProfile(_ p: RallyProfile) {
-        #if DEBUG
-        guard p != currentProfile else { return }
-        RallyProfile.active = p
-        currentProfile = p
-        tracks = [:]; displayStatus = [:]; activeBanner = nil
-        #endif
+        activeBanner = nil; lastResult = nil; displayStatus = [:]; separation = [:]
+        engine.reset(); pace = GroupPace(); bundler = AlertBundler(); held = nil; turnIsClose = false; smoothed = [:]; route = []; cumulative = []
     }
 
     func dismissBanner() {
         bannerTask?.cancel(); bannerTask = nil
         withAnimation(.easeOut(duration: 0.2)) { activeBanner = nil }
     }
+
+    /// The planned road, to tell "ahead" from "behind" along it.
+    var routeForPositions: ([Coord], [Double]) { (route, cumulative) }
+
+    /// "They split off on purpose": no more alerts about this rider until they are back with the group.
+    func markIntendedSplit(_ id: UUID) {
+        engine.markIntended(id)
+        if case .organiser = activeBanner?.audience { dismissBanner() }
+    }
+    func isIntendedSplit(_ id: UUID) -> Bool { engine.intended.contains(id) }
 
     private func loadRoute() {
         guard let app, let rideId, let ride = app.rides.first(where: { $0.id == rideId }) else { return }
@@ -421,56 +410,88 @@ final class RallyCoordinator {
 
     private func tick() {
         guard let app, let rideId else { return }
+        // Extra safety check: stop immediately if lifecycle left `.active` (e.g. return-home started).
+        if let snap = RideLifecycleManager.shared.snapshot, snap.rideId == rideId, snap.phase != .active {
+            stop()
+            return
+        }
         if route.isEmpty || organiserId == nil { loadRoute() }
         guard let myId = app.backendUserId else { return }
-        let p = profile
         let now = Date()
         let live = RideLiveLocationManager.shared
 
-        var fixes: [PackFix] = []
+        var fixes: [PackFix] = [], speed: [UUID: Double] = [:]
         if let loc = LocationService.shared.currentLocation,
-           loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= p.maxAccuracy,
+           loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= Self.maxAccuracy,
            now.timeIntervalSince(loc.timestamp) < staleAfter {
             fixes.append(PackFix(id: myId, name: app.displayName, coord: smooth(myId, Coord(loc.coordinate)),
                                  course: loc.course >= 0 && loc.speed > 1.5 ? loc.course : nil,
                                  accuracy: loc.horizontalAccuracy))
+            speed[myId] = max(0, loc.speed)
         }
         for (uid, r) in live.otherRidersLocations where uid != myId {
-            guard let age = live.secondsSinceHeard(uid), age < staleAfter else { continue }
-            if let acc = r.accuracy, acc > p.maxAccuracy { continue }
+            // Only positions that are still live: a delayed rider is "no news", not "falling behind".
+            guard let age = live.secondsSinceHeard(uid), age < LiveFreshness.liveWindow else { continue }
+            if let acc = r.accuracy, acc > Self.maxAccuracy { continue }
             fixes.append(PackFix(id: uid, name: r.name, coord: smooth(uid, Coord(lat: r.latitude, lon: r.longitude)),
                                  course: r.course ?? (r.speedKmh > 5 ? r.heading : nil),
                                  accuracy: r.accuracy))
+            speed[uid] = Double(r.speedKmh) / 3.6
         }
 
         let ride = app.rides.first { $0.id == rideId }
-        guard fixes.contains(where: { $0.id == myId }),
-              let result = PackGeometry.chain(fixes, gap: p.splitGap, route: route, cumulative: cumulative,
-                                              destination: ride?.plan.endCoord, organiserId: organiserId,
-                                              noiseFactor: p.noiseFactor) else {
-            lastResult = nil
-            displayStatus = [:]
-            for id in tracks.keys { tracks[id]?.apartSince = nil; tracks[id]?.direction = nil }
-            return
-        }
+        pace.update(Array(speed.values), now: now)
+        let config = SeparationConfig.road.tuned(Self.remoteTuning).adapted(toSpeed: pace.speed)
+        if engine.config != config { engine.config = config }
+        // Split a little below the alert distance: the engine decides with its own margins.
+        let result = fixes.contains { $0.id == myId }
+            ? PackGeometry.chain(fixes, gap: config.falling - config.margin, route: route, cumulative: cumulative,
+                                 destination: ride?.plan.endCoord, organiserId: organiserId, noiseFactor: Self.noiseFactor)
+            : nil
         lastResult = result
 
-        // Hysteresis for every rider (display), alerts for me and — if I'm the organiser — others.
-        var display: [UUID: PackStatus] = [:]
-        var organiserAlerts: [(name: String, direction: Direction, gap: Double)] = []
-        let names = Dictionary(fixes.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        for (id, raw) in result.status {
-            let (shown, fire) = evaluate(id: id, raw: raw, now: now, profile: p)
-            display[id] = shown
-            guard let fire else { continue }
-            if id == myId {
-                deliverToMe(direction: fire.direction, gap: fire.gap)
-            } else if organiserId == myId {
-                organiserAlerts.append((names[id] ?? "A rider", fire.direction, fire.gap))
+        let observations: [SeparationEngine.Observation] = result == nil ? [] : fixes.map { f in
+            let nearest = fixes.filter { $0.id != f.id }.map { PackGeometry.distance($0.coord, f.coord) }.min() ?? 0
+            return .init(id: f.id, status: result!.status[f.id] ?? .withGroup, speed: speed[f.id] ?? 0, neighbourGap: nearest)
+        }
+        let roster = Set(live.otherRidersLocations.keys).union([myId])
+        let events = engine.update(observations, roster: roster, now: now)
+        separation = engine.states
+        displayStatus = engine.states.filter { $0.value.level != .unavailable }.mapValues { st in
+            guard st.level == .falling || st.level == .separated else { return .withGroup }
+            switch st.side {
+            case .behind: return .behind(gap: st.gap)
+            case .ahead: return .ahead(gap: st.gap)
+            case .apart: return .apart(gap: st.gap)
             }
         }
-        displayStatus = display
-        if !organiserAlerts.isEmpty { deliverToOrganiser(organiserAlerts) }
+
+        let names = Dictionary(fixes.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        var away: [UUID] = []
+        for event in events {
+            switch event {
+            case .separated(let id, let side, let gap, _):
+                let direction: Direction = side == .behind ? .behind : side == .ahead ? .ahead : .apart
+                if id == myId { deliverToMe(myId, direction: direction, gap: gap) }
+                else if organiserId == myId { away.append(id) }
+            case .regrouped(let id):
+                if id == myId || organiserId == myId { regrouped(id == myId ? nil : names[id] ?? "A rider") }
+            }
+        }
+        let apart = Set(engine.states.filter { $0.value.level == .falling || $0.value.level == .separated }.keys)
+        let due = bundler.update(new: away, stillApart: apart, now: now)
+        let alerts = due.compactMap { id -> (id: UUID, name: String, direction: Direction, gap: Double)? in
+            guard let s = engine.states[id] else { return nil }
+            return (id, names[id] ?? "A rider", s.side == .behind ? .behind : s.side == .ahead ? .ahead : .apart, s.gap)
+        }
+        if !alerts.isEmpty { deliverToOrganiser(alerts.sorted { $0.gap > $1.gap }) }
+    }
+
+    private func isStillApart(_ ids: Set<UUID>) -> Bool {
+        ids.contains { id in
+            guard let l = engine.states[id]?.level else { return false }
+            return l == .falling || l == .separated
+        }
     }
 
     private func smooth(_ id: UUID, _ c: Coord) -> Coord {
@@ -481,87 +502,63 @@ final class RallyCoordinator {
         return s
     }
 
-    /// Hysteresis + cooldown for one rider. Returns what to show and, when due, an alert to fire.
-    private func evaluate(id: UUID, raw: PackStatus, now: Date, profile p: RallyProfile)
-        -> (shown: PackStatus, fire: (direction: Direction, gap: Double)?) {
-        var t = tracks[id] ?? Track()
-        defer { tracks[id] = t }
-        let direction: Direction? = {
-            switch raw {
-            case .withGroup: return nil
-            case .behind: return .behind
-            case .ahead: return .ahead
-            case .apart: return .apart
-            }
-        }()
-
-        guard let direction else {
-            // Together again — but only "rejoined" once clearly back (margin), else hold the last state.
-            t.apartSince = nil
-            if t.togetherSince == nil { t.togetherSince = now }
-            if now.timeIntervalSince(t.togetherSince!) >= p.rearm { t.armed = true }
-            if t.shownApart, now.timeIntervalSince(t.togetherSince!) < 2 * p.tick {
-                return (displayStatus[id] ?? .withGroup, nil)
-            }
-            t.shownApart = false
-            return (.withGroup, nil)
-        }
-        // Inside the margin band just past the split gap: keep the previous state.
-        if raw.gap < p.splitGap + p.rejoinMargin, !t.shownApart, t.apartSince == nil {
-            return (.withGroup, nil)
-        }
-
-        t.togetherSince = nil
-        if t.direction != direction { t.direction = direction; t.apartSince = t.apartSince ?? now }
-        if t.apartSince == nil { t.apartSince = now }
-        guard now.timeIntervalSince(t.apartSince!) >= max(p.sustain, p.tick) else {
-            return (t.shownApart ? raw : .withGroup, nil)
-        }
-        t.shownApart = true
-
-        let sinceLast = now.timeIntervalSince(t.lastAlert)
-        let shouldFire = (t.armed && sinceLast >= p.minimumGap) || sinceLast >= p.repeatCooldown
-        guard shouldFire else { return (raw, nil) }
-        t.armed = false
-        t.lastAlert = now
-        return (raw, (direction, raw.gap))
-    }
-
     // MARK: Delivery
 
-    private func deliverToMe(direction: Direction, gap: Double) {
-        show(RallyWarning(direction: direction, audience: .me, gapMeters: gap, firedAt: .now))
+    private func deliverToMe(_ me: UUID, direction: Direction, gap: Double) {
         let kind: ConvoyNotificationKind = switch direction {
         case .ahead: .rallyAhead(meters: Int(gap))
         case .behind: .rallyBehind(meters: Int(gap))
         case .apart: .rallyApart(meters: Int(gap))
         }
-        speak(direction == .behind ? "You've fallen behind the group." :
-              direction == .ahead ? "You're ahead of the group. Ease off." : "You've split from the group.")
-        Task { await NotificationService.shared.post(kind, id: "rally_me") }
+        deliver(RallyWarning(riders: [me], direction: direction, audience: .me, gapMeters: gap, firedAt: .now), kind, id: "rally_me",
+                speech: direction == .behind ? "You're behind the group." :
+                        direction == .ahead ? "You're ahead of the group." : "You're away from the group.")
     }
 
-    private func deliverToOrganiser(_ alerts: [(name: String, direction: Direction, gap: Double)]) {
+    private func deliverToOrganiser(_ alerts: [(id: UUID, name: String, direction: Direction, gap: Double)]) {
         let behind = alerts.contains { $0.direction == .behind }
         let gap = alerts.map(\.gap).max() ?? 0
         let names = alerts.map(\.name)
-        // My own alert wins the banner if both fire in the same tick.
-        if activeBanner?.audience != .me || activeBanner == nil {
-            show(RallyWarning(direction: behind ? .behind : alerts[0].direction,
-                              audience: .organiser(names: names), gapMeters: gap, firedAt: .now))
-        }
-        speak(names.count == 1 ? "\(names[0]) is \(behind ? "falling behind" : "away from the group")."
-                               : "\(names.count) riders are away from the group.")
-        Task { await NotificationService.shared.post(.rallyOrganiser(names: names, behind: behind, meters: Int(gap)),
-                                                     id: "rally_organiser") }
+        deliver(RallyWarning(riders: Set(alerts.map(\.id)), direction: behind ? .behind : alerts[0].direction,
+                             audience: .organiser(names: names), gapMeters: gap, firedAt: .now),
+                .rallyOrganiser(names: names, behind: behind, meters: Int(gap)), id: "rally_organiser",
+                speech: names.count == 1 ? "\(names[0]) is \(behind ? "behind" : "away from the group")."
+                                         : "\(names.count) riders are away from the group.")
     }
 
-    private func show(_ warning: RallyWarning) {
+    /// One alert, one way: the banner when the ride map is on screen, otherwise one notification.
+    private func deliver(_ warning: RallyWarning, _ kind: ConvoyNotificationKind, id: String, speech: String) {
+        let prefs = RideAlertPrefs.current
+        guard prefs.important else { return }
+        if ActiveRideSession.shared.isNavVisible, UIApplication.shared.applicationState == .active {
+            // My own alert stays on top.
+            if warning.audience != .me, activeBanner?.audience == .me || held?.warning.audience == .me { return }
+            if turnIsClose { held = (warning, speech) } else { show(warning, speech: speech) }
+        } else {
+            Task { await NotificationService.shared.post(kind, id: id) }
+        }
+    }
+
+    /// Good news is quiet: the banner goes away and the feed notes it.
+    private func regrouped(_ name: String?) {
+        if let banner = activeBanner, (name == nil) == (banner.audience == .me), !isStillApart(banner.riders) { dismissBanner() }
+        UNUserNotificationCenter.current()
+            .removeDeliveredNotifications(withIdentifiers: [name == nil ? "rally_me" : "rally_organiser"])
+        ActiveRideSession.shared.note(symbol: "person.3.fill", hue: Hue.sage,
+                                      title: name.map { "\($0) is back with the group" } ?? "You're back with the group")
+    }
+
+    private func show(_ warning: RallyWarning, speech: String) {
+        let prefs = RideAlertPrefs.current
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { activeBanner = warning }
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        if prefs.haptics {
+            if warning.audience == .me { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+            else { UIImpactFeedbackGenerator(style: .soft).impactOccurred() }
+        }
+        if prefs.spoken { speak(speech) }
         bannerTask?.cancel()
         bannerTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(10))
+            try? await Task.sleep(for: .seconds(7))
             guard !Task.isCancelled, self?.activeBanner?.id == warning.id else { return }
             self?.dismissBanner()
         }
@@ -575,75 +572,68 @@ final class RallyCoordinator {
 
 // MARK: - Banner
 
+/// The group pill opened up for a few seconds: who, and how far. Tap for the riders, swipe up to put it away.
 struct RallyBannerView: View {
     let warning: RallyCoordinator.RallyWarning
+    var onOpen: () -> Void
     var onDismiss: () -> Void
 
     private var hue: Color {
         switch warning.direction {
-        case .behind: return Hue.honey
-        case .ahead: return Hue.sky
-        case .apart: return Hue.rose
+        case .behind: Hue.honey
+        case .ahead: Hue.sky
+        case .apart: Hue.rose
         }
     }
     private var symbol: String {
-        if case .organiser = warning.audience { return "person.2.badge.gearshape.fill" }
         switch warning.direction {
-        case .behind: return "hare.fill"
-        case .ahead: return "gauge.with.dots.needle.33percent"
-        case .apart: return "arrow.triangle.branch"
+        case .behind: "arrow.down"
+        case .ahead: "arrow.up"
+        case .apart: "arrow.triangle.branch"
         }
     }
-    private var gapText: String {
-        warning.gapMeters < 1000 ? "\(max(10, Int(warning.gapMeters / 10) * 10)) m"
-                                 : String(format: "%.1f km", warning.gapMeters / 1000)
+    private var place: String {
+        switch warning.direction {
+        case .behind: "behind"
+        case .ahead: "ahead"
+        case .apart: "away from the group"
+        }
     }
     private var title: String {
         switch warning.audience {
-        case .me:
-            switch warning.direction {
-            case .behind: return "Catch up — you're behind"
-            case .ahead: return "Slow down — you're ahead"
-            case .apart: return "You've split from the group"
-            }
+        case .me: return warning.direction == .apart ? "You're away from the group" : "You're \(place)"
         case .organiser(let names):
-            if names.count > 1 { return "\(names.count) riders are away from the group" }
-            return "\(names.first ?? "A rider") is \(warning.direction == .behind ? "falling behind" : "away from the group")"
+            if names.count > 1 { return "\(names.count) riders are away" }
+            return "\(names.first ?? "A rider") is \(place)"
         }
     }
+    /// Never asks anybody to ride faster.
     private var detail: String {
+        let gap = RiderStatusTag.gap(warning.gapMeters)
         switch warning.audience {
-        case .me:
-            switch warning.direction {
-            case .behind: return "\(gapText) behind the group. Close the gap when it's safe."
-            case .ahead: return "\(gapText) ahead of the group. Ease off so they can regroup."
-            case .apart: return "\(gapText) from the group. Check you're on the route."
-            }
-        case .organiser(let names):
-            let who = names.count > 1 ? names.joined(separator: ", ") + " · " : ""
-            return "\(who)\(gapText) from the group. Consider waiting at a safe spot."
+        case .me: return warning.direction == .behind ? "\(gap) · no rush, ride your pace" : gap
+        case .organiser(let names): return names.count > 1 ? "Up to \(gap)" : warning.direction == .behind ? "\(gap) · wait if it's safe" : gap
         }
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            IconBadge(symbol: symbol, color: hue, size: 40)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).cvText(14, .semibold, color: CV.text, inter: true).lineLimit(2)
-                Text(detail).cvText(12, color: CV.muted, lineHeight: 16, inter: true).lineLimit(2)
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).font(.subheadline.bold()).foregroundStyle(hue)
+                    .frame(width: 34, height: 34).background(hue.opacity(0.22), in: Circle())
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                    Text(detail).font(.footnote).monospacedDigit().foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+                }
             }
-            Spacer(minLength: 4)
-            Button(action: onDismiss) {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(CV.muted).frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss")
+            .padding(.leading, 7).padding(.trailing, 18).frame(minHeight: 50)
+            .rideGlass(Capsule())
         }
-        .padding(12)
-        .pxCard(radius: 18, tint: hue)
-        .background(Color(hex: 0x131316), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        .buttonStyle(PressScale())
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .gesture(DragGesture(minimumDistance: 12).onEnded { if $0.translation.height < -10 { onDismiss() } })
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Shows the riders")
+        .accessibilityAction(named: "Dismiss", onDismiss)
     }
 }

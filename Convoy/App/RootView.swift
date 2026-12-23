@@ -8,15 +8,38 @@ struct RootView: View {
     // The Convoy cinematic brand animation plays on app launch
     @State private var isPlayingOpeningAnimation = true
 
+    private var session: AccountSession { .shared }
+    private static let isTesting = ProcessInfo.processInfo.arguments.contains("-skipAnimation")
+        || ProcessInfo.processInfo.arguments.contains("-pushRoute")
+        || ProcessInfo.processInfo.arguments.contains("-initialTabDiscover")
+        || ProcessInfo.processInfo.arguments.contains("-mainPhase")
+
     var body: some View {
         ZStack {
-            // Main app content
-            switch app.phase {
+            // Main app content. The account session (server-checked) picks the root, so a
+            // signed-out phone never flashes Home and a signed-in one never flashes Welcome.
+            switch session.stage {
+            case .resolving:
+                CV.bg.ignoresSafeArea()
             case .onboarding:
                 OnboardingFlow()
-            case .main:
+            case .ready:
                 MainShell()
             }
+
+            #if DEBUG
+            // A Debug build pointed at staging says so on every screen.
+            if SupabaseManager.isUsingNonProductionBackend {
+                VStack {
+                    Text("STAGING").font(.caption2.weight(.heavy)).foregroundStyle(.black)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.yellow))
+                        .accessibilityLabel("Connected to the staging server")
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+            #endif
 
             // Cinematic Brand Launch Animation
             if isPlayingOpeningAnimation {
@@ -27,17 +50,44 @@ struct RootView: View {
                 }
                 .transition(.opacity)
                 .zIndex(999)
+            } else if session.stage == .resolving {
+                ProgressView().tint(CV.muted).zIndex(998)
             }
+        }
+        .animation(.easeInOut(duration: 0.3), value: session.stage)
+        .alert("Account deleted", isPresented: Binding(
+            get: { session.deletionNotice != nil },
+            set: { if !$0 { session.deletionNotice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(session.deletionNotice ?? "")
         }
         .onAppear {
             // Read the weather while the opening animation plays, so Home has it ready.
             if app.phase == .main { WeatherService.shared.warmUp() }
             LandingArtCache.warmUp()
-            let isTesting = ProcessInfo.processInfo.arguments.contains("-skipAnimation")
-                || ProcessInfo.processInfo.arguments.contains("-pushRoute")
-                || ProcessInfo.processInfo.arguments.contains("-initialTabDiscover")
-            if isTesting {
+            if Self.isTesting {
                 isPlayingOpeningAnimation = false
+            }
+        }
+        .task {
+            session.onForcedSignOut = { await app.signOut() }
+            #if DEBUG
+            if Self.isTesting {
+                session.forceStage(app.phase == .main ? .ready : .onboarding(.welcome))
+                return
+            }
+            #endif
+            await session.resolve(localOnboarded: app.phase == .main)
+        }
+        .onChange(of: session.stage) { old, stage in
+            // Coming out of sign-up or sign-in the app is already in the foreground, so the scene-phase
+            // refresh below won't run: connect the live channels (ride changes, SOS) and load data now.
+            var justSignedIn = app.phase != .main
+            if case .onboarding = old { justSignedIn = true }
+            Task {
+                await apply(stage)
+                if stage == .ready, justSignedIn { await app.refreshEverything(force: true) }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -105,55 +155,30 @@ struct RootView: View {
     }
 }
 
-// MARK: - Onboarding Navigation Flow
-enum OnboardingRoute: Hashable {
-    case profile
-    case login
-}
+// Onboarding lives in Screens/Onboarding/NewRider/OnboardingFlow.swift.
 
-struct OnboardingFlow: View {
-    @Environment(AppState.self) private var app
-    @State private var path: [OnboardingRoute] = []
-
-    private var hasExistingProfile: Bool { StorageService.shared.loadUserProfile() != nil }
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            WelcomeView(
-                onContinueGuest: {
-                    if hasExistingProfile, let profile = StorageService.shared.loadUserProfile(), profile.hasCompletedOnboarding {
-                        app.completeOnboarding(
-                            name: profile.displayName,
-                            handle: profile.handle,
-                            imageData: profile.avatarImageData
-                        )
-                    } else {
-                        path.append(.profile)
-                    }
-                }
-            )
-            .navigationDestination(for: OnboardingRoute.self) { route in
-                switch route {
-                case .login:
-                    LoginView(onBack: pop)
-                case .profile:
-                    ProfileSetupView(onBack: pop, onLogin: { path.append(.login) }) {
-                        // After name entry and profile completion:
-                        // Complete onboarding and navigate directly to Home.
-                        // (NO opening animation replay here).
-                        app.completeOnboarding(
-                            name: app.displayName,
-                            handle: app.handle,
-                            imageData: app.avatarImageData
-                        )
-                    }
+extension RootView {
+    /// Keeps AppState in step with the account session.
+    fileprivate func apply(_ stage: AuthStage) async {
+        switch stage {
+        case .resolving:
+            break
+        case .ready:
+            if let id = session.account?.id { app.backendUserId = id }
+            if app.phase != .main {
+                if let row = session.profile {
+                    // Returning rider on a fresh install: Home opens as them, from the server.
+                    app.completeOnboarding(name: row.display_name, handle: row.username,
+                                           imageData: row.avatar_data.flatMap { Data(base64Encoded: $0) })
+                } else {
+                    app.phase = .main
                 }
             }
+        case .onboarding:
+            // The server no longer has a session for this phone (signed out, revoked or deleted
+            // elsewhere): clear what the last rider left here before the next one starts.
+            if app.phase == .main { await app.signOut() }
         }
-    }
-
-    private func pop() {
-        if !path.isEmpty { path.removeLast() }
     }
 }
 

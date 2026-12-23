@@ -174,9 +174,7 @@ struct AppleMapsTopBanner: View {
             }
         }
         .padding(14)
-        .background(RideHUD.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .liquidGlass(RoundedRectangle(cornerRadius: 28, style: .continuous), interactive: false)
-        .shadow(color: .black.opacity(0.35), radius: 16, y: 4)
+        .rideGlass(RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 }
 

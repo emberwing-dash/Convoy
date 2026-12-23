@@ -2,6 +2,7 @@
 // backed by Supabase (emergency_contacts, medical_ids, sos_events + raise_sos / resolve_sos).
 import Foundation
 import CoreLocation
+import UIKit
 import Supabase
 
 nonisolated struct EmergencyContact: Identifiable, Hashable, Codable, Sendable {
@@ -66,7 +67,37 @@ final class SafetyStore {
     static let shared = SafetyStore()
 
     enum Phase: Equatable { case idle, loading, loaded, failed(String) }
-    enum SOSState: Equatable { case idle, sending, sent(id: UUID?, alerted: Int), failed(String) }
+    enum SOSState: Equatable {
+        case idle, sending
+        /// No connection yet: this phone keeps trying by itself until it is through or the rider cancels.
+        case waiting(attempts: Int)
+        case sent(id: UUID?, alerted: Int)
+        case failed(String)
+    }
+
+    /// One press of the button. Kept on disk until the server has it, so closing the app doesn't lose it, and
+    /// sent with the same id every time, so it can never become two alarms.
+    nonisolated struct PendingSOS: Codable, Equatable, Sendable {
+        var id = UUID()
+        var rideId: UUID?
+        var lat: Double?
+        var lon: Double?
+        var accuracy: Double?
+        var fixAt: Date?
+        var pressedAt = Date()
+
+        /// An alarm nobody could be told about for this long is not raised out of the blue any more.
+        static let lifetime: TimeInterval = 2 * 3600
+        func isCurrent(now: Date = .now) -> Bool { now.timeIntervalSince(pressedAt) < Self.lifetime }
+        /// Seconds before the next try: quick at first, then steady.
+        static func delay(afterAttempt n: Int) -> TimeInterval { [1, 2, 4, 8, 15][min(max(n, 1), 5) - 1] }
+
+        mutating func take(_ l: CLLocation?) {
+            guard let l, l.horizontalAccuracy >= 0, fixAt.map({ l.timestamp > $0 }) ?? true,
+                  LiveLocationRules.isValid(lat: l.coordinate.latitude, lon: l.coordinate.longitude) else { return }
+            lat = l.coordinate.latitude; lon = l.coordinate.longitude; accuracy = l.horizontalAccuracy; fixAt = l.timestamp
+        }
+    }
 
     private(set) var contacts: [EmergencyContact] = []
     private(set) var medical = MedicalID()
@@ -74,6 +105,12 @@ final class SafetyStore {
     private(set) var phase: Phase = .idle
     var sos: SOSState = .idle
     private(set) var lastFix: CLLocation?
+    /// Riders of the group / contacts on Convoy the server alerted for the open SOS.
+    private(set) var alertedRiders = 0
+    private(set) var alertedContacts = 0
+    private var sendTask: Task<Void, Never>?
+    private var followTask: Task<Void, Never>?
+    private static let pendingKey = "sos.pending", resolveKey = "sos.pendingResolve"
 
     private var client: SupabaseClient { SupabaseManager.shared.client }
     private var uid: UUID? { client.auth.currentUser?.id }
@@ -104,8 +141,9 @@ final class SafetyStore {
             let (cc, mm, hh) = try await (c, m, h)
             contacts = cc; medical = mm.first ?? MedicalID(); history = hh
             phase = .loaded
-            if case .idle = sos, let open = hh.first(where: { $0.isActive && $0.createdAt > Date().addingTimeInterval(-6 * 3600) }) {
+            if case .idle = sos, UserDefaults.standard.data(forKey: Self.resolveKey) == nil, let open = hh.first(where: { $0.isActive && $0.createdAt > Date().addingTimeInterval(-6 * 3600) }) {
                 sos = .sent(id: open.id, alerted: 0)
+                follow(open.id)
             }
         } catch {
             phase = .failed(Self.message(error))
@@ -163,46 +201,167 @@ final class SafetyStore {
 
     // MARK: SOS
 
-    /// Records the SOS with the best location we have and alerts ride members + contacts on Convoy.
+    /// Raises an SOS: riders on the ride and emergency contacts who use Convoy are alerted by the server.
+    /// Without a connection it keeps trying; the screen offers a text message and 112 meanwhile.
     func raiseSOS(rideId: UUID?) async {
+        if case .sending = sos { return }
+        if case .waiting = sos { return }
+        var p = PendingSOS(rideId: rideId)
+        lastFix = LocationService.shared.currentLocation
+        p.take(lastFix)
+        Self.save(p, Self.pendingKey)
+        UserDefaults.standard.removeObject(forKey: Self.resolveKey)
         sos = .sending
-        let fix = LocationService.shared.currentLocation
-        lastFix = fix
-        nonisolated struct P: Encodable, Sendable { let p_ride_id: UUID?; let p_lat: Double?; let p_lon: Double?; let p_accuracy: Double? }
-        nonisolated struct R: Decodable, Sendable { let sos_id: UUID?; let recipients: Int? }
-        do {
-            let r: R = try await client.rpc("raise_sos", params: P(p_ride_id: rideId, p_lat: fix?.coordinate.latitude,
-                                                                  p_lon: fix?.coordinate.longitude,
-                                                                  p_accuracy: fix?.horizontalAccuracy)).execute().value
-            sos = .sent(id: r.sos_id, alerted: r.recipients ?? 0)
-            Task { await load(force: true) }
-        } catch {
-            sos = .failed(Self.message(error))
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        send(p)
+        await sendTask?.value
+    }
+
+    private func send(_ first: PendingSOS) {
+        sendTask?.cancel()
+        sendTask = Task { [weak self] in
+            var p = first, attempt = 0
+            while !Task.isCancelled, let self {
+                guard p.isCurrent() else { Self.save(PendingSOS?.none, Self.pendingKey); self.sos = .failed("There was no connection for too long. Call 112 or text your contacts."); return }
+                p.take(LocationService.shared.currentLocation)
+                if let l = LocationService.shared.currentLocation { self.lastFix = l }
+                do {
+                    let r = try await self.raise(p)
+                    guard !Task.isCancelled else { return }
+                    Self.save(PendingSOS?.none, Self.pendingKey)
+                    self.alertedRiders = r.riders ?? 0; self.alertedContacts = r.contacts ?? 0
+                    self.sos = .sent(id: r.sos_id, alerted: r.recipients ?? 0)
+                    if let id = r.sos_id { self.follow(id) }
+                    Task { await self.load(force: true) }
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    attempt += 1
+                    // Only a server that answers "no" ends it; everything else is worth another try.
+                    if error is PostgrestError, attempt >= 4 {
+                        Self.save(PendingSOS?.none, Self.pendingKey)
+                        self.sos = .failed(Self.message(error)); return
+                    }
+                    self.sos = .waiting(attempts: attempt)
+                    try? await Task.sleep(for: .seconds(PendingSOS.delay(afterAttempt: attempt)))
+                }
+            }
         }
     }
 
-    /// "I'm safe": closes the SOS and tells everyone who was alerted.
-    func resolveSOS() async {
-        if case .sent(let id?, _) = sos {
-            nonisolated struct P: Encodable, Sendable { let p_sos_id: UUID }
-            _ = try? await client.rpc("resolve_sos", params: P(p_sos_id: id)).execute()
+    nonisolated private struct Raised: Decodable, Sendable { let sos_id: UUID?; let recipients: Int?; let riders: Int?; let contacts: Int? }
+
+    private func raise(_ p: PendingSOS) async throws -> Raised {
+        nonisolated struct Old: Encodable, Sendable { let p_ride_id: UUID?; let p_lat: Double?; let p_lon: Double?; let p_accuracy: Double? }
+        nonisolated struct New: Encodable, Sendable {
+            let p_ride_id: UUID?; let p_lat: Double?; let p_lon: Double?; let p_accuracy: Double?
+            let p_client_id: UUID; let p_fix_at: Date?
         }
+        do {
+            return try await client.rpc("raise_sos", params: New(p_ride_id: p.rideId, p_lat: p.lat, p_lon: p.lon, p_accuracy: p.accuracy,
+                                                                 p_client_id: p.id, p_fix_at: p.fixAt)).execute().value
+        } catch where SupabaseManager.isMissingFunction(error) {
+            return try await client.rpc("raise_sos", params: Old(p_ride_id: p.rideId, p_lat: p.lat, p_lon: p.lon, p_accuracy: p.accuracy)).execute().value
+        }
+    }
+
+    /// While the SOS is open, the people alerted see where the rider is now (one row, overwritten).
+    private func follow(_ id: UUID) {
+        followTask?.cancel()
+        LocationService.shared.startTracking()      // does nothing when a ride already owns GPS
+        followTask = Task { [weak self] in
+            nonisolated struct P: Encodable, Sendable { let p_sos_id: UUID; let p_lat: Double; let p_lon: Double; let p_accuracy: Double; let p_fix_at: Date }
+            nonisolated struct R: Decodable, Sendable { let status: String }
+            var sent = self?.lastFix
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !Task.isCancelled, case .sent(let open?, _) = self.sos, open == id else { return }
+                guard let l = LocationService.shared.currentLocation, l.horizontalAccuracy >= 0,
+                      LiveLocationRules.isValid(lat: l.coordinate.latitude, lon: l.coordinate.longitude), l.timestamp > (sent?.timestamp ?? .distantPast) else { continue }
+                // Moved, much more accurate, or two minutes on: worth telling.
+                if let s = sent, l.distance(from: s) < 25, l.horizontalAccuracy > s.horizontalAccuracy / 2,
+                   l.timestamp.timeIntervalSince(s.timestamp) < 120 { continue }
+                do {
+                    let r: R = try await self.client.rpc("update_sos_location", params: P(
+                        p_sos_id: id, p_lat: l.coordinate.latitude, p_lon: l.coordinate.longitude,
+                        p_accuracy: l.horizontalAccuracy, p_fix_at: l.timestamp)).execute().value
+                    if r.status == "not_active" { return }
+                    sent = l; self.lastFix = l
+                } catch where SupabaseManager.isMissingFunction(error) { return } catch { continue }
+            }
+        }
+    }
+
+    /// Stops trying to send an SOS that hasn't gone out ("sent by mistake").
+    func cancelUnsentSOS() async {
+        sendTask?.cancel(); sendTask = nil
+        guard let p: PendingSOS = Self.load(Self.pendingKey) else { sos = .idle; return }
+        Self.save(PendingSOS?.none, Self.pendingKey)
         sos = .idle
+        // The last try may have reached the server without its answer reaching us: close that one too.
+        await load(force: true)
+        if case .sent(let id?, _) = sos, let e = history.first(where: { $0.id == id }), e.createdAt >= p.pressedAt.addingTimeInterval(-60) { await resolveSOS() }
+    }
+
+    /// "I'm safe": closes the SOS and tells everyone who was alerted. Repeated until the server has it.
+    func resolveSOS() async {
+        followTask?.cancel(); followTask = nil
+        if case .sent(let id?, _) = sos { Self.save(id, Self.resolveKey) }
+        sos = .idle; alertedRiders = 0; alertedContacts = 0
+        await flushResolve()
         await load(force: true)
     }
 
+    private func flushResolve() async {
+        nonisolated struct P: Encodable, Sendable { let p_sos_id: UUID }
+        guard let id: UUID = Self.load(Self.resolveKey) else { return }
+        for attempt in 1...5 {
+            do {
+                try await client.rpc("resolve_sos", params: P(p_sos_id: id)).execute()
+                UserDefaults.standard.removeObject(forKey: Self.resolveKey); return
+            } catch {
+                if error is PostgrestError { UserDefaults.standard.removeObject(forKey: Self.resolveKey); return }
+                try? await Task.sleep(for: .seconds(PendingSOS.delay(afterAttempt: attempt)))
+            }
+        }
+    }
+
+    /// App opened again: carry on with an SOS (or an "I'm safe") that hadn't reached the server.
+    func resumePending() async {
+        guard uid != nil else { return }
+        await flushResolve()
+        if let p: PendingSOS = Self.load(Self.pendingKey), sendTask == nil || sos == .idle { sos = .sending; send(p) }
+        else if case .sent(let id?, _) = sos, followTask == nil { follow(id) }
+    }
+
+    private static func save<T: Encodable>(_ v: T?, _ key: String) {
+        if let v, let d = try? JSONEncoder().encode(v) { UserDefaults.standard.set(d, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+    private static func load<T: Decodable>(_ key: String) -> T? {
+        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+    }
+
+    /// Contacts the server can't reach (not on Convoy): they get a text message from this phone.
+    var textOnlyContacts: [EmergencyContact] { sortedContacts.filter { $0.linkedUserId == nil } }
+
     /// The text that goes to contacts by SMS.
-    func smsBody(name: String) -> String {
+    func smsBody(name: String, now: Date = .now) -> String {
         var s = "SOS from \(name) on Convoy: I need help."
-        if let c = lastFix?.coordinate ?? LocationService.shared.currentLocation?.coordinate {
-            s += String(format: " My location: https://maps.apple.com/?q=%.5f,%.5f", c.latitude, c.longitude)
+        if let l = LocationService.shared.currentLocation ?? lastFix {
+            let minutes = Int(now.timeIntervalSince(l.timestamp) / 60)
+            s += minutes >= 2 ? " Where I was \(minutes) min ago:" : " My location:"
+            s += String(format: " https://maps.apple.com/?q=%.5f,%.5f", l.coordinate.latitude, l.coordinate.longitude)
         }
         if let b = medical.bloodType { s += " Blood type \(b)." }
         if !medical.allergies.isEmpty { s += " Allergies: \(medical.allergies.joined(separator: ", "))." }
         return s
     }
 
-    func reset() { contacts = []; medical = MedicalID(); history = []; phase = .idle; sos = .idle
+    func reset() {
+        sendTask?.cancel(); sendTask = nil; followTask?.cancel(); followTask = nil
+        UserDefaults.standard.removeObject(forKey: Self.pendingKey); UserDefaults.standard.removeObject(forKey: Self.resolveKey)
+        alertedRiders = 0; alertedContacts = 0
+        contacts = []; medical = MedicalID(); history = []; phase = .idle; sos = .idle
         EmergencyCardStore.shared.wipe() }
 
     static func message(_ error: Error) -> String { SafetyError.from(error).localizedDescription }

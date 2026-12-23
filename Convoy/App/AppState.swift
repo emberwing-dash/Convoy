@@ -35,7 +35,7 @@ enum NotificationType: String, Codable, Hashable {
         case .crewJoined: self = .crewJoined
         case .crewLeft: self = .crewLeft
         case .rideInvite: self = .rideInvite
-        case .rideUpdated: self = .rideUpdated
+        case .rideUpdated, .rideReachedHome, .rideInviteAccepted, .rideMemberLeft, .rideMemberRemoved, .sosResolved: self = .rideUpdated
         case .rideStarted: self = .rideStarted
         case .rideCompleted: self = .rideCompleted
         case .rideCancelled: self = .rideCancelled
@@ -153,6 +153,7 @@ enum Route: Hashable {
     case userSearch(SearchContext)
     case chatbot
     case emergencyContacts, medicalID, sosHistory, emergencyQR
+    case account
     case placeholder(String)
 }
 
@@ -187,6 +188,15 @@ final class AppState {
     var hasCompletedPermissions: Bool = UserDefaults.standard.bool(forKey: "hasCompletedPermissionPrompt")
     var activeRideMedia: [RideMediaItem] = []
 
+    /// A photo taken during the ride: counted for the ride screen and saved to the phone straight away
+    /// (with where it was taken) so it is still there in the ride summary and on the share cards.
+    func captureRidePhoto(_ data: Data, rideId: UUID?) {
+        activeRideMedia.append(RideMediaItem(rideId: rideId, type: .photo, photoData: data))
+        guard let rideId else { return }
+        let here = LocationService.shared.currentLocation.map { Coord($0.coordinate) }
+        RidePhotoStore.shared.add(data, rideId: rideId, at: here)
+    }
+
     // Profile
     var displayName = "Rider"
     var handle = "rider"
@@ -199,6 +209,7 @@ final class AppState {
                 UserDefaults.standard.removeObject(forKey: "backendUserId")
             }
             GarageStore.shared.setOwner(backendUserId)
+            if let backendUserId { claimLocalData(for: backendUserId) }
         }
     }
 
@@ -234,6 +245,8 @@ final class AppState {
     var rides: [Ride] = []
     /// The ride currently being navigated (persisted so live location + rally alerts resume after a relaunch).
     var activeRideID: UUID? = nil
+    /// A ride this rider is on was just started by its organiser: the app offers to join it.
+    var startedRidePrompt: UUID? = nil
     var completedRides: [PersistedRideEntity] = []
     var lastCompletedRideID: UUID? = nil
     var lastCreatedRideID: UUID? = nil
@@ -332,7 +345,9 @@ final class AppState {
             self.backendUserId = authId
         }
 
-        Task {
+        // Only a rider who finished setup needs a session (and profile row) right away. A new
+        // phone gets its account during onboarding, so nothing is created before the rider chooses.
+        if phase == .main { Task {
             if let validId = try? await SupabaseManager.shared.ensureAuthenticatedUser(displayName: self.displayName, handle: self.handle) {
                 await MainActor.run {
                     self.backendUserId = validId
@@ -342,7 +357,7 @@ final class AppState {
                     self.backendUserId = liveId
                 }
             }
-        }
+        } }
 
         let entities = StorageService.shared.loadActiveRides()
         self.rides = entities
@@ -374,6 +389,14 @@ final class AppState {
             let routeName = ProcessInfo.processInfo.arguments[idx + 1]
             switch routeName {
             case "discoverMap": self.path.append(.discoverMap)
+            #if DEBUG
+            case "rideComplete": self.tab = .ride; self.path.append(.rideComplete)
+            case "lastRide":
+                self.tab = .ride
+                if let id = RideRecorder.shared.logs.filter({ $0.rideId != nil }).max(by: { $0.endedAt < $1.endedAt })?.rideId {
+                    self.path.append(.pastRide(id))
+                }
+            #endif
             case "discoverSearch": self.tab = .discover; self.path.append(.discoverSearch)
             case "discoverPlaces": self.path.append(.discoverPlaces)
             case "discoverSaved": self.path.append(.discoverSaved)
@@ -489,6 +512,8 @@ final class AppState {
                 }
                 self.path.append(.planReview)
             case "chatbot": self.path.append(.chatbot)
+            case "account": self.tab = .ride; self.path.append(.account)
+            case "logFillUp": self.path.append(.logFillUp)
             default: break
             }
         }
@@ -545,9 +570,20 @@ final class AppState {
         social.onNotificationsChanged = { [weak self] in self?.rebuildNotifications() }
         // A live notification (friend request, crew invite, join request…) refreshes the whole
         // list, including the request types the inbox RPC doesn't return.
-        social.onLiveEvent = { [weak self] in await self?.refreshNotifications(force: true) }
+        social.onLiveEvent = { [weak self] in
+            guard let self else { return }
+            await self.refreshNotifications(force: true)
+            // An accepted join request (or an invite or ride change) changes Home too: move the ride
+            // from "Waiting for approval" into your rides, soonest first, without reopening the app.
+            await self.refreshRides(force: true)
+            await self.refreshMyPendingRideJoins()
+        }
+        social.onRidesChanged = { [weak self] in await self?.ridesChangedOnServer() }
         await social.start(userId: userId)
-        await PushNotificationManager.shared.requestAuthorizationAndRegister()
+        await SOSAlertStore.shared.refresh()
+        await PendingLeaves.flush()
+        // The permission prompt itself is shown in context (first ride or crew), see MainShell.
+        await PushNotificationManager.shared.registerIfAuthorized()
         await PushNotificationManager.shared.uploadTokenIfPossible()
         await NotificationPrefsStore.shared.load(userId: userId)
         await social.uploadPendingRideLogs()
@@ -563,7 +599,14 @@ final class AppState {
             await MainActor.run {
                 let fetchedIds = Set(fetched.map { $0.id })
                 // Keep local rides the server hasn't seen yet (offline-created or local test rides)
-                let localOnly = self.rides.filter { !fetchedIds.contains($0.id) }
+                // Someone else's ride the server no longer lists for me: I was removed or it was cancelled.
+                let localOnly = self.rides.filter {
+                    !fetchedIds.contains($0.id) && (self.isRideAdmin($0) || $0.id == self.activeRideID)
+                }
+                for gone in self.rides where !fetchedIds.contains(gone.id) && !localOnly.contains(where: { $0.id == gone.id }) {
+                    StorageService.shared.removeRide(id: gone.id)
+                    NotificationService.shared.cancelRideReminder(rideId: gone.id)
+                }
                 let hidden = self.hiddenRideIDs
                 let done = Set(self.completedRides.map(\.id))
                 self.rides = (fetched + localOnly)
@@ -579,6 +622,50 @@ final class AppState {
         } catch {
             print("[Rides] refresh failed: \(error)")
         }
+    }
+
+    /// The server says something about my rides changed (joined, removed, started, edited, cancelled).
+    func ridesChangedOnServer(ifOlderThan age: TimeInterval = 0) async {
+        if age > 0, let t = ridesLoadedAt, Date().timeIntervalSince(t) < age { return }
+        let running = Set(rides.filter { $0.tag == "Ongoing" }.map(\.id))
+        await refreshRides(force: true)
+        await refreshMyPendingRideJoins()
+        if let ride = rides.first(where: {
+            $0.tag == "Ongoing" && !running.contains($0.id) && !$0.isCompleted && !isRideAdmin($0) && $0.rsvp == .going
+        }), !ActiveRideSession.shared.isActive {
+            startedRidePrompt = ride.id
+        }
+        if let id = startedRidePrompt, rides.first(where: { $0.id == id })?.tag != "Ongoing" { startedRidePrompt = nil }
+    }
+
+    /// Leaves a trip someone else organises: the server frees the seat, tells the organiser and ends live access.
+    @discardableResult
+    func leaveRide(_ id: UUID) async -> Bool {
+        lastSocialError = nil
+        do {
+            guard try await GroupNavigationAPI.leaveTrip(rideId: id) else { hideRide(id); return true }   // older server
+        } catch {
+            lastSocialError = SocialError.from(error).message
+            return false
+        }
+        if activeRideID == id || ActiveRideSession.shared.rideId == id { endActiveRide(id: id) }
+        SharingConsent.forget(id)
+        NotificationService.shared.cancelRideReminder(rideId: id)
+        rides.removeAll { $0.id == id }
+        StorageService.shared.removeRide(id: id)
+        popToRoot()
+        return true
+    }
+
+    /// Organiser: takes a rider off the ride. Their access to the live ride ends with it.
+    @discardableResult
+    func removeRider(_ rider: UUID, from rideId: UUID) async -> Bool {
+        lastSocialError = nil
+        do { try await GroupNavigationAPI.removeMember(rideId: rideId, userId: rider) }
+        catch { lastSocialError = SocialError.from(error).message; return false }
+        if let i = rides.firstIndex(where: { $0.id == rideId }) { rides[i].riders.removeAll { $0.id == rider } }
+        await refreshRides(force: true)
+        return true
     }
 
     /// Withdraws my pending request to join a ride (Home → "Waiting for approval" → ✕).
@@ -668,7 +755,7 @@ final class AppState {
         for item in social.inbox {
             let type = NotificationType(inbox: item.kind)
             fresh.append(AppNotification(
-                id: item.id, type: type, title: type.fallbackTitle, subtitle: item.body,
+                id: item.id, type: type, title: type.fallbackTitle, subtitle: item.line,
                 avatarData: item.actor?.avatarData, date: item.createdAt,
                 requestId: item.id, crewId: nil, rideId: item.rideId,
                 actorName: item.actor?.name, actorHandle: item.actor?.username,
@@ -970,17 +1057,57 @@ final class AppState {
         StorageService.shared.saveOnboardingCompleted(name: displayName, handle: self.handle, imageData: imageData)
     }
 
+    /// Rides, photos and fill-ups on this phone belong to one account. When a different account
+    /// signs in (a new guest, another Apple ID), the previous rider's data is removed so nobody
+    /// sees trips they never rode. The first account seen after this update keeps its data.
+    static let localDataOwnerKey = "localData.ownerId"
+    private func claimLocalData(for id: UUID) {
+        let d = UserDefaults.standard
+        let owner = d.string(forKey: Self.localDataOwnerKey)
+        d.set(id.uuidString, forKey: Self.localDataOwnerKey)
+        guard let owner, owner != id.uuidString else { return }
+        wipeAccountLocalData()
+    }
+
+    /// Clears one rider's local history, on disk and in memory.
+    func wipeAccountLocalData() {
+        RideRecorder.shared.clearAll()
+        RideCoverStore.shared.clearAll()
+        RidePhotoStore.shared.clearAll()
+        StorageService.shared.clearAccountData()
+        lastRideLog = nil
+        rides = []
+        completedRides = []
+        crews = []
+        friends = []
+        notifications = []
+        outgoingRideRequests = []
+        pendingRideJoinRequests = []
+        pendingRideJoinsByMe = []
+        savedRoutes = []
+        savedPlaces = []
+        fillUps = []
+        activeRideMedia = []
+        activeRideID = nil
+        lastCompletedRideID = nil
+        ridesLoadedAt = nil
+        crewsLoadedAt = nil
+        friendsLoadedAt = nil
+        notificationsLoadedAt = nil
+    }
+
     func signOut() async {
-        await ActiveRideSession.shared.stopLocal()
+        await ActiveRideSession.shared.resetAllLifecycleState()
         activeRideID = nil
         UserDefaults.standard.removeObject(forKey: "activeRideID")
         await PushNotificationManager.shared.unregisterCurrentDevice()
         NotificationService.shared.clearAll()
         await social.reset()
         SafetyStore.shared.reset()
-        RideRecorder.shared.clearAll()
-        RideCoverStore.shared.clearAll()
-        lastRideLog = nil
+        SOSAlertStore.shared.reset()
+        startedRidePrompt = nil
+        wipeAccountLocalData()
+        UserDefaults.standard.removeObject(forKey: Self.localDataOwnerKey)
         lastSocialError = nil
         try? await SupabaseManager.shared.signOut()
 
@@ -1257,14 +1384,14 @@ final class AppState {
             role: "member",
             source: "friend"
         )
-        rides[idx].riders.append(newRider)
-        StorageService.shared.saveRide(rides[idx])
-
-        if let _ = backendUserId {
-            Task {
-                try? await SupabaseManager.shared.inviteRiderToRide(rideId: rideId, userId: friend.id)
-            }
+        // The server decides (organiser only, ride not finished); the roster shows only invites it kept.
+        if backendUserId != nil {
+            do { try await SupabaseManager.shared.inviteRiderToRide(rideId: rideId, userId: friend.id) }
+            catch { lastSocialError = SocialError.from(error).message; return false }
         }
+        guard let i = rides.firstIndex(where: { $0.id == rideId }) else { return false }
+        if !rides[i].riders.contains(where: { $0.id == friend.id }) { rides[i].riders.append(newRider) }
+        StorageService.shared.saveRide(rides[i])
         return true
     }
 
@@ -1272,23 +1399,24 @@ final class AppState {
     func acceptRideInvitation(rideId: UUID) async -> Bool {
         // Tell the server. The invite may not be on this phone yet (it arrived as a notification),
         // in which case the server answer is all we have to go on.
-        let isLocal = rides.contains { $0.id == rideId }
-        if let userId = backendUserId ?? SupabaseManager.shared.currentUserId {
-            do { try await SupabaseManager.shared.acceptRideInvitation(rideId: rideId, userId: userId) }
-            catch {
-                if !isLocal { lastSocialError = SocialError.from(error).message; return false }
-            }
+        // A refusal (ride full, ride finished, invite withdrawn) must not show me as going.
+        guard let userId = backendUserId ?? SupabaseManager.shared.currentUserId else {
+            lastSocialError = "You're not signed in yet. Check your connection and try again."
+            return false
         }
+        do { try await SupabaseManager.shared.acceptRideInvitation(rideId: rideId, userId: userId) }
+        catch { lastSocialError = SocialError.from(error).message; return false }
+        hiddenRideIDs.remove(rideId.uuidString)      // declined or removed earlier, invited again now
         guard let idx = rides.firstIndex(where: { $0.id == rideId }) else {
             await refreshRides(force: true)
             return rides.contains { $0.id == rideId }
         }
         rides[idx].rsvp = .going
-        if let riderIdx = rides[idx].riders.firstIndex(where: { $0.name == displayName }) {
+        if let riderIdx = rides[idx].riders.firstIndex(where: { $0.id == userId }) {
             rides[idx].riders[riderIdx].status = .accepted
         } else {
             rides[idx].riders.append(Rider(
-                id: backendUserId ?? UUID(),
+                id: userId,
                 name: displayName,
                 avatarData: avatarImageData,
                 status: .accepted,
@@ -1306,8 +1434,9 @@ final class AppState {
         guard let userId = backendUserId ?? SupabaseManager.shared.currentUserId else { return false }
         do { try await SupabaseManager.shared.declineRideInvitation(rideId: rideId, userId: userId) }
         catch { lastSocialError = SocialError.from(error).message; return false }
+        // The server no longer lists a declined ride; hiding it here too would hide a second invitation.
         rides.removeAll { $0.id == rideId }
-        hiddenRideIDs.insert(rideId.uuidString)
+        StorageService.shared.removeRide(id: rideId)
         return true
     }
 
@@ -1356,14 +1485,8 @@ final class AppState {
         StorageService.shared.markRideActive(id: id)
         if let idx = rides.firstIndex(where: { $0.id == id }) { rides[idx].tag = "Ongoing" }
         // GPS, live sharing, pack alerts and the ride lifecycle all live in the session, which keeps
-        // running whatever screen is open.
+        // running whatever screen is open. The organiser's session also starts the ride for everyone.
         Task { await ActiveRideSession.shared.start(rideId: id, app: self) }
-        // Organiser starting the ride tells everyone on it (the server ignores this for other riders).
-        if let ride = rides.first(where: { $0.id == id }), ActiveRideSession.isOrganiser(ride, me: backendUserId),
-           !StorageService.shared.wasRideStartAnnounced(id: id) {
-            StorageService.shared.markRideStartAnnounced(id: id)
-            Task { try? await SupabaseManager.shared.markRideStarted(rideId: id) }
-        }
     }
 
     /// New profile photo: shown at once, kept on this phone, and saved to your profile so riders see it.
@@ -1414,6 +1537,7 @@ final class AppState {
 
     /// After a relaunch (app was closed mid-ride): resume the ride session so sharing continues.
     func resumeActiveRideIfNeeded() async {
+        await ActiveRideSession.shared.restoreLifecycleStateIfNeeded(app: self)
         guard let id = activeRideID, !ActiveRideSession.shared.isActive else { return }
         if !rides.contains(where: { $0.id == id }) { await refreshRides(force: true) }
         guard rides.contains(where: { $0.id == id }) else { return }
@@ -1444,6 +1568,7 @@ final class AppState {
             if activeRide != nil, path.last != .rideNav { push(.rideNav) }
             return
         }
+        if tap.kind == "sos" { await SOSAlertStore.shared.open(rideId: tap.rideId); if SOSAlertStore.shared.shown != nil { return } }
         if tap.kind == "ride_session_ended" { return }   // the summary is already on screen
         if let rideId = tap.rideId {
             await refreshRides(force: true)
@@ -1483,7 +1608,11 @@ final class AppState {
     func endActiveRide(id: UUID) {
         NotificationService.shared.cancelRideReminder(rideId: id)
         if activeRideID == id || activeRideID == nil {
-            Task { await ActiveRideSession.shared.stopLocal() }
+            // Only this ride's session: another ride may be running.
+            Task {
+                let session = ActiveRideSession.shared
+                if session.rideId == nil || session.rideId == id { await session.stopLocal() }
+            }
         }
         if activeRideID == id {
             activeRideID = nil
@@ -1519,6 +1648,7 @@ final class AppState {
             lastRideLog = RideRecorder.shared.log(forRide: id)
         }
         activeRideMedia.removeAll()
+        ActiveRideSession.shared.prepareReturnHome(rideId: id)
         endActiveRide(id: id)
         StorageService.shared.markRideCompleted(id: id)
         completedRides = StorageService.shared.loadCompletedRides()
@@ -1596,7 +1726,11 @@ final class AppState {
         }
         if ride.riders.contains(where: { $0.id == userId && $0.status == .accepted }) { return true }
         do {
-            let requestId = try await SocialRepository.shared.requestToJoin(rideId: ride.id, note: note, viaFeed: false)
+            guard let requestId = try await SocialRepository.shared.requestToJoin(rideId: ride.id, note: note, viaFeed: false) else {
+                // I had an invitation: asking accepted it, so I'm on the ride now.
+                await refreshRides(force: true)
+                return true
+            }
             let request = RideJoinRequest(
                 id: requestId, rideId: ride.id, requesterId: userId, organizerId: ride.organiserId ?? userId,
                 status: .pending, requesterName: displayName, requesterHandle: handle,

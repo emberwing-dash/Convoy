@@ -106,12 +106,16 @@ struct LogFillUpView: View {
     private var valid: Bool { odoValue > (app.fillUps.last?.odo ?? 0) && litresValue > 0 && priceValue > 0 }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            ScreenBackground()
+        VStack(spacing: 0) {
+            // Fixed header: the form scrolls below it, never under it.
+            ZStack {
+                Text("Log fill-up").cvText(17, .semibold, inter: true)
+                HStack { CircleBackButton { app.pop() }; Spacer() }.padding(.horizontal, 20)
+            }.frame(height: 52).padding(.top, 4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 8) { Circle().fill(CV.accent).frame(width: 6, height: 6); Text("Fill-up \(second ? 2 : 1) of 2 · full tank").cvText(12, .semibold, inter: true) }
-                        .padding(.horizontal, 12).frame(height: 25).background(Color.white.opacity(0.1), in: Capsule()).padding(.top, 62)
+                        .padding(.horizontal, 12).frame(height: 25).background(Color.white.opacity(0.1), in: Capsule()).padding(.top, 8)
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(alignment: .top) {
                             Text("ODOMETER").cvText(11, .semibold, color: CV.text.opacity(0.55), tracking: 0.5, inter: true)
@@ -145,7 +149,7 @@ struct LogFillUpView: View {
                     }.padding(.horizontal, 16).frame(height: 72).background(panel, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1)).padding(.top, 14)
                     VStack(spacing: 0) {
-                        detail("calendar", "Date", "Today, 9:41 AM"); Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1).padding(.leading, 48)
+                        detail("calendar", "Date", "Today, \(Date.now.formatted(date: .omitted, time: .shortened))"); Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1).padding(.leading, 48)
                         detail("location", "Fuel station", "Add (optional)", dim: true)
                     }.background(panel, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1)).padding(.top, 14)
@@ -153,11 +157,26 @@ struct LogFillUpView: View {
                         .cvText(12, color: CV.text.opacity(0.5), inter: true).frame(maxWidth: .infinity).padding(.top, 28)
                 }.padding(.horizontal, 20).padding(.bottom, 20)
             }.scrollDismissesKeyboard(.interactively).scrollIndicators(.hidden)
-            GarageNav(title: "Log fill-up") { Color.clear.frame(width: 44) }
         }
+        .background(ScreenBackground())
         .safeAreaInset(edge: .bottom) {
-            PrimaryButton(title: "Save fill-up") { save() }.opacity(valid ? 1 : 0.4).padding(.horizontal, 20).padding(.bottom, 8)
+            // Hidden while typing: the number pad has no return key, so the keyboard bar carries Next / Done.
+            if focus == nil {
+                PrimaryButton(title: "Save fill-up") { save() }.opacity(valid ? 1 : 0.4).disabled(!valid)
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 8)
+                    .background(LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.85)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+            }
         }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                if focus != .price {
+                    Button("Next") { focus = focus == .odo ? .litres : .price }.fontWeight(.semibold)
+                }
+                Button("Done") { focus = nil }.fontWeight(.semibold)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: focus == nil)
         .navigationBarBackButtonHidden().toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .onAppear { focus = .odo }
@@ -169,7 +188,7 @@ struct LogFillUpView: View {
     }
     private func save() {
         guard valid else { return }
-        app.fillUps.append(FillUp(odo: odoValue, litres: litresValue, price: priceValue))
+        app.addFillUp(FillUp(odo: odoValue, litres: litresValue, price: priceValue))   // also saved on the phone + synced
         focus = nil
         if app.fillUps.count >= 2 { app.path.removeLast(); app.push(.mileageResults) } else { app.path.removeLast(); app.push(.mileageProgress) }
     }

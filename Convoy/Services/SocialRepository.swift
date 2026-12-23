@@ -185,13 +185,16 @@ final class SocialRepository {
         try await run("close_open_ride", P(p_ride_id: rideId))
     }
 
-    /// Returns the new request's id.
-    func requestToJoin(rideId: UUID, note: String?, viaFeed: Bool) async throws -> UUID {
+    /// Returns the request's id (the existing one on a retry), or nil when I had been invited and asking
+    /// accepted that invitation instead.
+    func requestToJoin(rideId: UUID, note: String?, viaFeed: Bool) async throws -> UUID? {
         nonisolated struct P: Encodable, Sendable { let p_ride_id: UUID; let p_note: String?; let p_source: String }
-        nonisolated struct R: Decodable, Sendable { let id: UUID }
+        nonisolated struct R: Decodable, Sendable { let id: UUID?; let status: String? }
         let r: R = try await call("create_ride_join_request",
                                   P(p_ride_id: rideId, p_note: note, p_source: viaFeed ? "feed" : "code"))
-        return r.id
+        if r.status == "accepted" { return nil }
+        guard let id = r.id else { throw SocialError(message: "The server didn't confirm the request. Try again.") }
+        return id
     }
 
     func respond(requestId: UUID, accept: Bool) async throws -> Int {

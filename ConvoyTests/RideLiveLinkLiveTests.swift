@@ -10,11 +10,12 @@ import Supabase
 
 @MainActor
 @Suite("Ride live link · live Realtime round trip",
-       .enabled(if: ProcessInfo.processInfo.environment["CONVOY_LIVE_TESTS"] == "1"))
+       .enabled(if: ProcessInfo.processInfo.environment["CONVOY_LIVE_TESTS"] == "1" && BackendIsolationTests.stagingConfigured))
 struct RideLiveLinkLiveTests {
+    /// Staging only (CONVOY_TEST_SUPABASE_URL / _KEY); this used to talk to production.
     private func makeClient() -> SupabaseClient {
-        SupabaseClient(supabaseURL: URL(string: "https://avykoruhcgwpmvmddlta.supabase.co")!,
-                       supabaseKey: ChatbotBackend.publishableKey)
+        let b = SupabaseManager.backend(environment: ProcessInfo.processInfo.environment)
+        return SupabaseClient(supabaseURL: b.url, supabaseKey: b.key)
     }
 
     @Test func stopEventAndPositionReachTheOtherPhone() async throws {

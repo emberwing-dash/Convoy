@@ -56,6 +56,15 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     private(set) var distanceFromRoute: Double = .infinity
     private(set) var isOffRoute: Bool = false
     private(set) var progressFraction: Double = 0       // 0…1
+    /// Accurate fixes in a row that were far from the road. One stray fix is never "off route".
+    @ObservationIgnored private var offRouteStreak = 0
+
+    /// Off the road line by more than this (metres), with an accurate fix, counts as off route.
+    nonisolated static let offRouteMetres: Double = 45
+    /// Fixes less accurate than this (metres) neither start nor end "off route".
+    nonisolated static let offRouteMaxAccuracy: Double = 50
+    /// Accurate off-road fixes in a row needed before the rider is off route.
+    nonisolated static let offRouteFixesNeeded = 2
 
     var isAuthorized: Bool {
         authorizationStatus == .authorizedWhenInUse || authorizationStatus == .authorizedAlways
@@ -121,6 +130,22 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         if authorizationStatus == .notDetermined && !ProcessInfo.processInfo.arguments.contains("-pushRoute") {
             manager.requestWhenInUseAuthorization()
         }
+    }
+
+    /// A position for "current location" asks: the latest fix if it's recent, otherwise turns GPS on
+    /// and waits up to `timeout` seconds for one. nil when permission is off or no fix arrives.
+    func freshFix(maxAge: TimeInterval = 120, timeout: TimeInterval = 8) async -> CLLocation? {
+        if let l = currentLocation, -l.timestamp.timeIntervalSinceNow < maxAge { return l }
+        if authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
+        if authorizationStatus == .denied || authorizationStatus == .restricted { return nil }
+        manager.startUpdatingLocation()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let l = currentLocation, -l.timestamp.timeIntervalSinceNow < maxAge { return l }
+            if authorizationStatus == .denied || authorizationStatus == .restricted { return nil }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        return currentLocation ?? manager.location
     }
 
     func startTracking() {
@@ -196,6 +221,7 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         routePolyline = coords
         routeProgressIndex = 0
         isOffRoute = false
+        offRouteStreak = 0
         distanceFromRoute = .infinity
         recomputeRemaining(from: 0)
         if let dest = coords.last {
@@ -210,6 +236,7 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         remainingDistance = 0
         progressFraction = 0
         isOffRoute = false
+        offRouteStreak = 0
     }
 
     private func recomputeRemaining(from start: Int) {
@@ -229,23 +256,49 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
             ? Double(start) / Double(max(1, routePolyline.count - 1)) : 0
     }
 
+    /// Shortest distance (metres) from `point` to the road line, searched in a window around
+    /// `index`, and the index of the route point that starts the closest segment.
+    nonisolated static func distanceToRoute(_ point: CLLocationCoordinate2D,
+                                            polyline: [CLLocationCoordinate2D],
+                                            around index: Int) -> (distance: Double, index: Int) {
+        guard polyline.count > 1 else { return (.infinity, 0) }
+        let lower = max(0, index - 5)
+        let upper = min(polyline.count - 2, index + 60)
+        guard lower <= upper else { return (.infinity, index) }
+        // Flat metres around the rider: exact enough over a few hundred metres.
+        let mPerLat = 111_320.0
+        let mPerLon = 111_320.0 * cos(point.latitude * .pi / 180)
+        func xy(_ c: CLLocationCoordinate2D) -> (Double, Double) {
+            ((c.longitude - point.longitude) * mPerLon, (c.latitude - point.latitude) * mPerLat)
+        }
+        var best = Double.infinity, bestIndex = index
+        for i in lower...upper {
+            let (ax, ay) = xy(polyline[i]), (bx, by) = xy(polyline[i + 1])
+            let dx = bx - ax, dy = by - ay
+            let len2 = dx * dx + dy * dy
+            let t = len2 > 0 ? max(0, min(1, -(ax * dx + ay * dy) / len2)) : 0
+            let px = ax + t * dx, py = ay + t * dy
+            let d = (px * px + py * py).squareRoot()
+            if d < best { best = d; bestIndex = t > 0.5 ? i + 1 : i }
+        }
+        return (best, bestIndex)
+    }
+
     private func updateRouteProgress(location: CLLocation) {
         guard routePolyline.count > 1 else { return }
 
-        // Search window around last index — cheap, avoids snapping to the wrong leg of an out-and-back.
-        let lower = max(0, routeProgressIndex - 5)
-        let upper = min(routePolyline.count - 1, routeProgressIndex + 60)
-        var minDist = Double.infinity
-        var closest = routeProgressIndex
-        for i in lower...upper {
-            let c = routePolyline[i]
-            let d = location.distance(from: CLLocation(latitude: c.latitude, longitude: c.longitude))
-            if d < minDist { minDist = d; closest = i }
-        }
-
+        // Search window around the last position: cheap, and avoids snapping to the wrong leg of an
+        // out-and-back road. Planned routes keep only ~240 points, so points can be hundreds of metres
+        // apart on a straight road: measure to the road *between* the points, not to the points.
+        let (minDist, closest) = Self.distanceToRoute(location.coordinate, polyline: routePolyline,
+                                                      around: routeProgressIndex)
         distanceFromRoute = minDist
-        // Off-route if we're >45 m from the polyline for at least one update
-        isOffRoute = minDist > 45
+
+        // Only accurate fixes decide; two in a row far from the road before rerouting.
+        if location.horizontalAccuracy >= 0, location.horizontalAccuracy <= Self.offRouteMaxAccuracy {
+            offRouteStreak = minDist > Self.offRouteMetres ? offRouteStreak + 1 : 0
+            isOffRoute = offRouteStreak >= Self.offRouteFixesNeeded
+        }
 
         if !isOffRoute, closest > routeProgressIndex {
             routeProgressIndex = closest

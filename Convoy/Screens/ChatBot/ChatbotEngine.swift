@@ -151,13 +151,15 @@ final class ChatbotEngine {
     private var apiMessages: [[String: Any]] = []
     private let dailyLimit = 9999
 
-    private let endpoint = URL(string: "https://avykoruhcgwpmvmddlta.supabase.co/functions/v1/groq-proxy")!
+    private let endpoint = SupabaseManager.functionURL("groq-proxy")
     private let supabaseKey = "sb_publishable_4cTQxSHnQbUtxLE_n2Rz7A_YDCuQ5-0"
     private var toolFailureRetries = 0
     private var rateLimitRetries = 0
     private var isExecutingTool = false
     // V2 only: one-off adjustments after specific server errors.
     private var v2ForceAllTools = false
+    /// Where the rider is, for the system prompt ("near me", distances). Refreshed each turn.
+    private var userArea: (name: String, coord: Coord)?
     private var v2OmitReasoningEffort = false
 
     private static let countKey = "chat.promptsToday"
@@ -417,6 +419,7 @@ final class ChatbotEngine {
         defer { isThinking = false; thinkingStatus = nil; saveState() }
         backend = ChatbotBackend.current
         v2ForceAllTools = false
+        await refreshUserArea()
 
         let sysPrompt: [String: Any] = ["role": "system", "content": buildSystemPrompt(app: app)]
         if apiMessages.first?["role"] as? String == "system" {
@@ -583,7 +586,9 @@ final class ChatbotEngine {
 
         let lastUser = apiMessages.last(where: { ($0["role"] as? String) == "user" })?["content"] as? String ?? ""
         var names = v2ForceAllTools ? Set(ChatTools.allToolNames) : ChatToolSelector.select(lastUserText: lastUser, draft: rideDraft)
-        let known = Set(ChatTools.allToolNames)
+        // The deployed V2 proxy rejects tools it doesn't know yet; keep those V1-only until it's redeployed.
+        names.subtract(ChatTools.v2Pending)
+        let known = Set(ChatTools.allToolNames).subtracting(ChatTools.v2Pending)
         let plannedToolTokens = ChatHistoryCompactor.estimateTokens(ChatTools.schemas(named: names))
         let history = ChatHistoryCompactor.compact(
             ChatHistoryCompactor.sanitize(apiMessages, knownTools: known),
@@ -660,6 +665,14 @@ final class ChatbotEngine {
         return json
     }
 
+    private func refreshUserArea() async {
+        guard let loc = await LocationService.shared.freshFix(timeout: 3) else { return }
+        let c = Coord(loc.coordinate)
+        if let a = userArea, a.coord.distanceKm(to: c) < 1 { return }
+        let name = await LocationService.shared.reverseGeocode(coordinate: loc.coordinate)
+        userArea = (name.isEmpty ? "lat \(String(format: "%.3f", c.lat)), lon \(String(format: "%.3f", c.lon))" : name, c)
+    }
+
     private func buildSystemPrompt(app: AppState) -> String {
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "EEEE, MMMM d, yyyy 'at' h:mm a"
@@ -692,6 +705,7 @@ final class ChatbotEngine {
         TODAY'S DATE IS: \(currentDate)
 
         USER CONTEXT:
+        - Location: \(userArea.map { "near \($0.name) (\(String(format: "%.4f", $0.coord.lat)), \(String(format: "%.4f", $0.coord.lon)))" } ?? "unknown (permission off or no GPS yet)")
         - Crews: \(crews.isEmpty ? "None" : crews)
         - Friends: \(friends.isEmpty ? "None" : friends)
 
@@ -710,6 +724,10 @@ final class ChatbotEngine {
            - "started": destination resolved uniquely. Continue to step 2.
            - "needs_choice": multiple places matched. Read the "options" array, then ask the user which one by number (1-based). When they reply with a number, call select_location(kind: "destination", index: N).
            - "no_results": nothing matched. Ask the user to be more specific (include city/state).
+        1b. If the user's messages ALREADY gave the start ("from my current location", "from Indiranagar") or the time
+           ("tomorrow 6am"), set them straight away with set_ride_start / set_ride_time. Never ask for something
+           the user already told you. "current location", "my location", "here", "where I am" all mean
+           set_ride_start(location: "Current Location", use_current_location: true).
         2. Ask ONE question at a time based on "Missing Fields".
            - Missing "start":
              * Ask where the ride starts; suggest "current location".
@@ -738,6 +756,14 @@ final class ChatbotEngine {
 
         COMMUNITY / FEED:
         - post_to_crew_feed(code: "RIDE123", caption: "...", max_riders: 6) — post an open ride you organise to the Crew feed.
+
+        LOCATION & WEATHER:
+        - get_my_location — where the user is now. get_weather(place?) — weather now (omit place = user's location).
+        - "near me" / "nearby" means near the user's Location above; prefer places with small km_from_user.
+        - When options carry km_from_user, mention the distance (e.g. "Nandi Hills – Chikkaballapur, ~60 km").
+        - If location is unknown and needed, say location access is off and ask for a town name instead.
+        - Give weather as plain sentences, never a numbered or bulleted list. e.g. "Nandi Hills: 20°C, clear,
+          light wind, no rain — good to ride."
 
         READ-ONLY INFO (no confirmation needed):
         - list_my_rides — the user's upcoming rides (title, code, when, distance).

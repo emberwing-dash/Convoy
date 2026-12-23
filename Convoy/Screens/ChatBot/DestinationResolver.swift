@@ -31,7 +31,18 @@ enum DestinationResolver {
 
     @MainActor
     static func resolve(_ query: String, purpose: Purpose) async -> Decision {
-        decide(query: query, options: await search(query, purpose: purpose), purpose: purpose)
+        decide(query: query, options: nearestFirst(await search(query, purpose: purpose)), purpose: purpose,
+               near: LocationService.shared.currentLocation.map { Coord($0.coordinate) })
+    }
+
+    /// Options closest to the rider first (unchanged when their location isn't known).
+    @MainActor
+    static func nearestFirst(_ options: [LocationOption]) -> [LocationOption] {
+        guard let here = LocationService.shared.currentLocation.map({ Coord($0.coordinate) }) else { return options }
+        return options.enumerated().sorted {
+            let a = $0.element.coord.distanceKm(to: here), b = $1.element.coord.distanceKm(to: here)
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map(\.element)
     }
 
     /// Runs Apple Maps search (places/areas first, then points of interest) and returns
@@ -106,8 +117,16 @@ enum DestinationResolver {
     // MARK: Decision (pure — unit tested)
 
     /// Picks a place only when it's unambiguous; otherwise asks the rider to choose.
-    nonisolated static func decide(query: String, options: [LocationOption], purpose: Purpose) -> Decision {
+    nonisolated static func decide(query: String, options: [LocationOption], purpose: Purpose, near: Coord? = nil) -> Decision {
         guard !options.isEmpty else { return .none }
+        // Same name in several places, but only one is in riding range of the rider: take that one
+        // ("Nandi Hills" from Bengaluru is not the one in Hyderabad).
+        if let near, purpose == .destination {
+            let q = normalize(query)
+            let named = options.filter { ($0.isGeographic ?? true) && normalize($0.name) == q }
+                .map { ($0, $0.coord.distanceKm(to: near)) }.sorted { $0.1 < $1.1 }
+            if named.count > 1, named[0].1 <= 250, named[1].1 >= max(400, named[0].1 * 4) { return .unique(named[0].0) }
+        }
         // For destinations, geographic places win; businesses are a last resort and never auto-picked.
         let geographic = options.filter { $0.isGeographic ?? true }
         if purpose == .destination {

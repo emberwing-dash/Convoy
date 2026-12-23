@@ -1,18 +1,15 @@
 // RideLiveLocationManager.swift — the live link between the phones on one ride.
 //
-// One Supabase Realtime channel per ride (`ride_location_<ride id>`):
-//   • "location"   broadcast — each rider's position, ~every 2 s while moving, 10 s heartbeat when still.
+// One Supabase Realtime channel per ride. With the group-navigation backend it is the private channel
+// `ride_live_<ride>_<session number>`: the server gives this phone the name, and changes the number when a rider
+// is removed or leaves, so they can't keep listening. Older servers use `ride_location_<ride>`.
+//   • "location"   broadcast — a position (LiveLocationRules decides when: ~2 s moving, 9 s standing still).
 //   • "ride_event" broadcast — stops added/removed, rider arrived/left, ride ended.
-//   • Presence     — tracked once per join (identity only) so joins and leaves are visible.
+//   • "session_changed" / "sos_changed" — sent by the database: "ask the server again". Only ever a hint.
 //
-// Earlier versions decoded the *outer* broadcast envelope ({event, payload:{…}}), so every location
-// broadcast was dropped and riders only appeared through Presence, which was re-sent with every
-// update (two messages per fix). Positions now travel once, as broadcast, and are parsed correctly.
-//
-// Privacy: when `isPrivate` is true the channel is joined as a private channel, which Supabase only
-// allows for users that pass the RLS policies on `realtime.messages` (accepted ride members — see
-// supabase/migrations/20261118010000_ride_live_location_private.sql). Receivers additionally ignore
-// senders that are not accepted members of the ride.
+// Every location and event is signed (LiveMessageSigning) and checked against the key the server lists for
+// that rider, so one member can't pose as another. A position carries how old its GPS fix was when sent, so
+// an old spot is never shown as live. Positions are never written to a table.
 //
 // This type only moves data. The ride lifecycle (when to start/stop) belongs to ActiveRideSession.
 import Foundation
@@ -20,7 +17,7 @@ import CoreLocation
 import MapKit
 import Supabase
 
-public struct RiderLiveLocation: Identifiable, Codable, Sendable, Hashable {
+nonisolated public struct RiderLiveLocation: Identifiable, Codable, Sendable, Hashable {
     public var id: UUID { userId }
     public let userId: UUID
     public let name: String
@@ -35,13 +32,15 @@ public struct RiderLiveLocation: Identifiable, Codable, Sendable, Hashable {
     public var course: Double? = nil
     /// Horizontal accuracy of the fix in metres. nil from older app versions.
     public var accuracy: Double? = nil
+    /// How old the GPS fix was when it was sent, in seconds (same clock, so no skew). nil from older versions.
+    public var fixAge: Double? = nil
 
     public var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     }
 
     public init(userId: UUID, name: String, latitude: Double, longitude: Double, heading: Double, speedKmh: Int,
-                timestamp: TimeInterval, course: Double? = nil, accuracy: Double? = nil) {
+                timestamp: TimeInterval, course: Double? = nil, accuracy: Double? = nil, fixAge: Double? = nil) {
         self.userId = userId
         self.name = name
         self.latitude = latitude
@@ -51,14 +50,15 @@ public struct RiderLiveLocation: Identifiable, Codable, Sendable, Hashable {
         self.timestamp = timestamp
         self.course = course
         self.accuracy = accuracy
+        self.fixAge = fixAge
     }
 }
 
 /// How current a rider's position is, judged by when *this* phone last heard from them.
-enum LiveFreshness: Hashable, Sendable {
+nonisolated enum LiveFreshness: Hashable, Sendable {
     case live, delayed, offline
 
-    /// Phones send at least every 4 s (heartbeat), so 20 s without news means a real gap.
+    /// Phones send at least every 9 s (standing still), so 20 s without news means a real gap.
     static let liveWindow: TimeInterval = 20
     static let offlineAfter: TimeInterval = 45
 
@@ -86,7 +86,7 @@ final class RideLiveLocationManager {
 
     /// Latest position from every other rider (including stale ones — see `freshness(of:)`).
     private(set) var otherRidersLocations: [UUID: RiderLiveLocation] = [:]
-    /// When this phone last received something from each rider.
+    /// When each rider's shown position was last true (arrival time minus the age of the GPS fix).
     private(set) var lastHeard: [UUID: Date] = [:]
     private(set) var connection: Connection = .idle
     private(set) var currentRideId: UUID?
@@ -103,14 +103,35 @@ final class RideLiveLocationManager {
     /// First position from a rider in this session (used to re-send shared stops to late joiners).
     @ObservationIgnored var onRiderAppeared: ((UUID) -> Void)?
 
+    /// The database says something about the ride changed ("session_changed", "sos_changed").
+    @ObservationIgnored var onHint: ((String) -> Void)?
+
+    /// This launch's signing key. Its public half is registered when entering navigation.
+    @ObservationIgnored let signer = LiveSigner()
+    /// The server's current channel and rider keys. nil on servers without group navigation.
+    @ObservationIgnored private(set) var session: LiveSession?
+    @ObservationIgnored private var keys: [UUID: String] = [:]
+    @ObservationIgnored private var joinedTopic: String?
+    /// Smallest (arrival − sent) per rider: the clock difference. Anything above it is a real delay.
+    @ObservationIgnored private var clockOffset: [UUID: TimeInterval] = [:]
+    @ObservationIgnored private var lastGoodFix: CLLocation?
+    @ObservationIgnored private var jumps = 0
+
     @ObservationIgnored private var channel: RealtimeChannelV2?
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var userId: UUID?
     @ObservationIgnored private var displayName = ""
     @ObservationIgnored private var isPrivate = false
+    /// When false (e.g. rider opted out of sharing during return-home), position broadcasts are suppressed
+    /// while durable status events on the same ride channel can still be received/sent.
+    private(set) var isLocationBroadcastAllowed = true
     @ObservationIgnored private var lastSent: (loc: CLLocation, at: Date)?
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    /// Counts connection attempts, so one that was overtaken (or stopped) while waiting gives up.
+    @ObservationIgnored private var connectGeneration = 0
+    /// Joined at least once for this ride: any later join means messages may have been missed in between.
+    @ObservationIgnored private var hasJoined = false
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     /// Ride events waiting for the server to confirm them (re-sent after a reconnect).
     @ObservationIgnored private var outbox: [RideWireEvent] = []
@@ -120,7 +141,12 @@ final class RideLiveLocationManager {
     /// Set when the server reported an authorization error on the current join.
     @ObservationIgnored private var serverRefusedJoin = false
 
+    #if DEBUG
+    /// Tests make their own; the app always uses `shared` (one channel per ride).
+    init() {}
+    #else
     private init() {}
+    #endif
 
     // MARK: Riders (for the UI)
 
@@ -145,35 +171,91 @@ final class RideLiveLocationManager {
 
     // MARK: Lifecycle
 
-    func startSharing(rideId: UUID, userId: UUID, displayName: String, isPrivate: Bool = false) async {
+    func startSharing(rideId: UUID, userId: UUID, displayName: String, isPrivate: Bool = false, broadcastLocation: Bool = true,
+                      session: LiveSession? = nil) async {
+        self.isLocationBroadcastAllowed = broadcastLocation
+        if currentRideId == rideId, let session { adopt(session) }
         if currentRideId == rideId, isSharing, channel != nil { return }
         if currentRideId != nil { await stopSharing() }
         currentRideId = rideId
         self.userId = userId
         self.displayName = displayName
-        self.isPrivate = isPrivate
+        self.isPrivate = isPrivate || session != nil
+        self.isLocationBroadcastAllowed = broadcastLocation
         isSharing = true
+        if let session { adopt(session) }
         reconnectAttempt = 0
         startClock()
         await connect()
     }
 
+    /// Takes the server's latest word on this ride: who may send, with which key, on which channel.
+    func adopt(_ s: LiveSession) {
+        guard s.isMember else { return }
+        session = s
+        keys = s.riders.reduce(into: [:]) { $0[$1.userId] = $1.key }
+        allowedSenders = Set(s.riders.map(\.userId))
+        // Gone from the ride, or no longer sharing: off the map now.
+        let sharing = Set(s.riders.filter(\.sharing).map(\.userId))
+        for id in otherRidersLocations.keys where !sharing.contains(id) { forgetPosition(of: id) }
+        if isSharing, let joinedTopic, joinedTopic != s.topic {
+            reconnectAttempt = 0
+            reconnectTask?.cancel(); reconnectTask = nil
+            Task { await reconnect(immediately: true) }
+        }
+    }
+
+    /// This account lost access: leave the channel, forget everyone's position, stop trying.
+    func accessEnded() async {
+        reconnectTask?.cancel(); reconnectTask = nil
+        tasks.forEach { $0.cancel() }; tasks = []
+        systemSubscription = nil
+        connectGeneration += 1
+        let ending = channel
+        channel = nil
+        if let ending { await SupabaseManager.shared.client.removeChannel(ending) }
+        joinedTopic = nil; session = nil; keys = [:]
+        allowedSenders = []; outbox = []
+        otherRidersLocations.removeAll(); lastHeard.removeAll()
+        isLocationBroadcastAllowed = false
+        connection = .denied
+    }
+
+    /// Toggles position broadcasting on the existing channel without creating duplicate subscriptions.
+    func setLocationBroadcastEnabled(_ enabled: Bool) {
+        let wasSending = isLocationBroadcastAllowed && lastSent != nil
+        isLocationBroadcastAllowed = enabled
+        if !enabled {
+            lastSent = nil
+            // Others would keep seeing me at my last spot for up to 45 s; tell them I've stopped.
+            if wasSending, isSharing, let me = userId {
+                let e = RideWireEvent(kind: .sharingStopped, senderId: me, senderName: displayName)
+                Task { await self.sendEvent(e) }
+            }
+        }
+    }
+
     func stopSharing() async {
         isSharing = false
+        hasJoined = false
+        connectGeneration += 1
         reconnectTask?.cancel(); reconnectTask = nil
         clockTask?.cancel(); clockTask = nil
         tasks.forEach { $0.cancel() }; tasks = []
         systemSubscription = nil
-        if let ch = channel {
-            await ch.untrack()
-            await SupabaseManager.shared.client.removeChannel(ch)
+        let ending = channel
+        channel = nil     // first, so closing it isn't mistaken for a lost connection
+        if let ending {
+            if session == nil { await ending.untrack() }
+            await SupabaseManager.shared.client.removeChannel(ending)
         }
-        channel = nil
+        session = nil; keys = [:]; joinedTopic = nil; clockOffset = [:]; lastGoodFix = nil; jumps = 0
         currentRideId = nil
         otherRidersLocations.removeAll()
         lastHeard.removeAll()
         allowedSenders = []
         lastSent = nil
+        isLocationBroadcastAllowed = true
         outbox = []
         seenEvents = []
         connection = .idle
@@ -182,7 +264,8 @@ final class RideLiveLocationManager {
     /// Re-joins if the channel isn't live (after a network change or returning to the app).
     func resync() async {
         guard isSharing, connection != .denied else { return }
-        if let ch = channel, ch.status == .subscribed { return }
+        // Joining already: the library retries by itself, and starting over would only make it slower.
+        if let ch = channel, ch.status == .subscribed || ch.status == .subscribing { return }
         await reconnect(immediately: true)
     }
 
@@ -192,14 +275,19 @@ final class RideLiveLocationManager {
 
     private func connect() async {
         guard let rideId = currentRideId, let userId else { return }
+        connectGeneration += 1
+        let generation = connectGeneration
         connection = reconnectAttempt == 0 ? .connecting : .reconnecting
         serverRefusedJoin = false
         let client = SupabaseManager.shared.client
-        let topic = Self.topic(for: rideId)
+        let secure = session
+        let topic = secure?.topic ?? Self.topic(for: rideId)
+        joinedTopic = topic
 
         // Only accepted members may be on a ride's channel. Checked first so a removed rider gets a
         // clear "not on this ride" instead of a retry loop (the server enforces it again on private joins).
-        if await Self.isAcceptedMember(rideId: rideId, userId: userId) == false {
+        // With a server session the membership answer came with it.
+        if secure == nil, await Self.isAcceptedMember(rideId: rideId, userId: userId) == false {
             connection = .denied
             return
         }
@@ -217,6 +305,7 @@ final class RideLiveLocationManager {
             await client.removeChannel(leftover)
         }
 
+        guard isSharing, generation == connectGeneration else { return }
         let privateChannel = isPrivate
         let ch = client.channel(topic) { config in
             config.broadcast.receiveOwnBroadcasts = false
@@ -234,7 +323,9 @@ final class RideLiveLocationManager {
 
         let locations = ch.broadcastStream(event: "location")
         let events = ch.broadcastStream(event: "ride_event")
-        let presence = ch.presenceChange()
+        let hints = ["session_changed", "sos_changed"].map { ($0, ch.broadcastStream(event: $0)) }
+        // Presence costs a message to everybody for every join; the server session already lists who is here.
+        let presence = secure == nil ? ch.presenceChange() : nil
         let status = ch.statusChange
 
         tasks.forEach { $0.cancel() }
@@ -242,20 +333,25 @@ final class RideLiveLocationManager {
             Task { [weak self] in
                 for await json in locations {
                     guard let self, !Task.isCancelled else { return }
-                    if let loc = Self.decode(RiderLiveLocation.self, from: json) { self.receive(loc, me: userId) }
+                    if let loc = self.open(RiderLiveLocation.self, json, event: "location", sender: \.userId) { self.receive(loc, me: userId) }
                 }
             },
             Task { [weak self] in
                 for await json in events {
                     guard let self, !Task.isCancelled else { return }
-                    if let e = Self.decode(RideWireEvent.self, from: json), e.senderId != userId, self.accepts(e.senderId),
+                    if let e = self.open(RideWireEvent.self, json, event: "ride_event", sender: \.senderId),
+                       e.kind != .unknown,
+                       e.senderId != userId,
+                       self.accepts(e.senderId),
                        self.seenEvents.insert(e.id).inserted {
-                        self.lastHeard[e.senderId] = Date()
+                        // Hearing an event says nothing about where the rider is: positions keep their own age.
+                        if e.kind == .sharingStopped || e.kind == .riderLeft { self.forgetPosition(of: e.senderId) }
                         self.onEvent?(e)
                     }
                 }
             },
             Task { [weak self] in
+                guard let presence else { return }
                 for await action in presence {
                     guard let self, !Task.isCancelled else { return }
                     // Older app versions track their full position in Presence: use it as a position.
@@ -273,30 +369,50 @@ final class RideLiveLocationManager {
                 }
             },
             Task { [weak self] in
+                // A new channel first reports its starting state, "unsubscribed". That, and closing a channel
+                // we replaced, are not lost connections: reacting to them dropped the new, healthy channel
+                // two seconds later, over and over. A join that fails is handled where it is awaited below.
+                var wasSubscribed = false
                 for await s in status {
-                    guard let self, !Task.isCancelled else { return }
+                    guard let self, !Task.isCancelled, self.channel === ch else { return }
                     switch s {
                     case .subscribed:
+                        wasSubscribed = true
                         self.connection = .live
                         self.reconnectAttempt = 0
+                        // Nothing sent while we were away is delivered later, so ask what changed.
+                        if self.hasJoined { self.onHint?("sos_changed"); self.onHint?("session_changed") }
+                        self.hasJoined = true
                         await self.flushOutbox()
                     case .unsubscribed:
-                        if self.isSharing { await self.reconnect(immediately: false) }
+                        if wasSubscribed, self.isSharing { await self.reconnect(immediately: false) }
                     default: break
                     }
                 }
             },
-        ]
+        ] + hints.map { name, stream in
+            Task { [weak self] in
+                for await _ in stream {
+                    guard let self, !Task.isCancelled else { return }
+                    self.onHint?(name)
+                }
+            }
+        }
 
         do {
             try await ch.subscribeWithError()
+            guard channel === ch else { return }
             connection = .live
-            try? await ch.track(PresenceIdentity(userId: userId, name: displayName))
+            if secure == nil { try? await ch.track(PresenceIdentity(userId: userId, name: displayName)) }
             lastSent = nil   // send a fresh fix right away on the next update
             await flushOutbox()
         } catch {
+            guard channel === ch else { return }     // replaced or stopped meanwhile
             print("⚠️ [RideLive] subscribe failed: \(error.localizedDescription)")
-            if serverRefusedJoin {
+            if serverRefusedJoin, secure != nil {
+                // Removed, or the session number moved on while joining: the server's answer decides.
+                onHint?("session_changed")
+            } else if serverRefusedJoin {
                 // Authorization refused: retrying won't help. Stay off the channel and say so.
                 connection = .denied
                 if let old = channel { await client.removeChannel(old) }
@@ -333,8 +449,17 @@ final class RideLiveLocationManager {
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled, self.isSharing else { return }
-            if let old = self.channel { await SupabaseManager.shared.client.removeChannel(old) }
+            // The library rejoins by itself when the network returns; don't tear that down again.
+            let wanted = self.session?.topic ?? self.currentRideId.map(Self.topic(for:))
+            if let ch = self.channel, self.joinedTopic == wanted, ch.status == .subscribed || ch.status == .subscribing {
+                self.reconnectTask = nil
+                if ch.status == .subscribed { self.connection = .live }
+                return
+            }
+            let old = self.channel
             self.channel = nil
+            if let old { await SupabaseManager.shared.client.removeChannel(old) }
+            guard !Task.isCancelled, self.isSharing else { return }
             self.reconnectTask = nil
             await self.connect()
         }
@@ -358,20 +483,59 @@ final class RideLiveLocationManager {
 
     // MARK: Receiving
 
-    private func accepts(_ sender: UUID) -> Bool {
-        if allowedSenders.isEmpty || allowedSenders.contains(sender) { return true }
+    /// Only accepted riders of this ride are shown. With no roster yet nobody is trusted (an empty list
+    /// used to let any sender through); the session refreshes the roster when it hears someone new.
+    func accepts(_ sender: UUID) -> Bool {
+        if allowedSenders.contains(sender) { return true }
         onUnknownSender?(sender)
         return false
     }
 
-    private func receive(_ loc: RiderLiveLocation, me: UUID) {
+    /// A rider who stopped sharing disappears from the map at once.
+    func forgetPosition(of rider: UUID) {
+        otherRidersLocations.removeValue(forKey: rider)
+        clockOffset.removeValue(forKey: rider)
+        lastHeard.removeValue(forKey: rider)
+    }
+
+    func receive(_ loc: RiderLiveLocation, me: UUID) {
         guard loc.userId != me, accepts(loc.userId) else { return }
         let isNew = otherRidersLocations[loc.userId] == nil
         // Drop out-of-order messages (older than what we already have from this rider).
-        if let existing = otherRidersLocations[loc.userId], existing.timestamp > loc.timestamp { return }
+        // The same message twice (or replayed by someone) changes nothing either.
+        if let existing = otherRidersLocations[loc.userId], existing.timestamp >= loc.timestamp { return }
+        guard LiveLocationRules.isBelievable(loc) else { return }
+        // The rider told the server they stopped sharing: a late message doesn't bring them back.
+        if let member = session?.riders.first(where: { $0.userId == loc.userId }), !member.sharing {
+            onUnknownSender?(loc.userId)
+            return
+        }
+        let now = Date()
+        let offset = now.timeIntervalSince1970 - loc.timestamp
+        let best = min(clockOffset[loc.userId] ?? offset, offset)
+        clockOffset[loc.userId] = best
         otherRidersLocations[loc.userId] = loc
-        lastHeard[loc.userId] = Date()
+        lastHeard[loc.userId] = now.addingTimeInterval(-(loc.fixAge ?? 0) - (offset - best))
         if isNew { onRiderAppeared?(loc.userId) }
+    }
+
+    /// A message from another phone. With a server session it must be signed by the rider it claims to be from.
+    func open<T: Decodable>(_ type: T.Type, _ json: JSONObject, event: String, sender: KeyPath<T, UUID>) -> T? {
+        guard let session, let rideId = currentRideId else { return Self.decode(type, from: json) }
+        guard let m = Self.decode(SignedLiveMessage.self, from: json) else { return nil }
+        guard let key = keys[m.s],
+              let value = LiveSigner.open(type, m, publicKey: key, event: event, rideId: rideId, epoch: session.epoch),
+              value[keyPath: sender] == m.s else {
+            onUnknownSender?(m.s)     // perhaps a rider who just restarted the app: ask the server for the new key
+            return nil
+        }
+        return value
+    }
+
+    private func broadcast<T: Codable & Sendable>(_ message: T, event: String, on ch: RealtimeChannelV2) async throws {
+        guard let session, let rideId = currentRideId, let userId else { return try await ch.broadcast(event: event, message: message) }
+        guard let sealed = signer.seal(message, from: userId, event: event, rideId: rideId, epoch: session.epoch) else { return }
+        try await ch.broadcast(event: event, message: sealed)
     }
 
     /// The SDK hands broadcast listeners the envelope `{event, payload: {…}, type}`; the data is in `payload`.
@@ -383,15 +547,20 @@ final class RideLiveLocationManager {
 
     // MARK: Sending
 
-    /// Sends this rider's position: every ~2 s while moving (≥ 5 m), a 4 s heartbeat when still.
+    /// Sends this rider's position when LiveLocationRules says it is good enough and due.
     func sendLocationUpdate(loc: CLLocation, heading: CLHeading?, userId: UUID, displayName: String) {
-        guard isSharing, let ch = channel, ch.status == .subscribed else { return }
+        guard isSharing, isLocationBroadcastAllowed, let ch = channel, ch.status == .subscribed else { return }
         let now = Date()
-        if let last = lastSent {
-            let elapsed = now.timeIntervalSince(last.at)
-            let moved = last.loc.distance(from: loc)
-            guard (elapsed >= 2 && moved >= 5) || elapsed >= 4 else { return }
+        switch LiveLocationRules.rejection(loc, previous: lastGoodFix, now: now) {
+        case .jump where jumps >= 3: break      // three in a row agree: it is where the rider really is
+        case .jump: jumps += 1; return
+        case .some: return
+        case nil: break
         }
+        jumps = 0
+        lastGoodFix = loc
+        guard LiveLocationRules.shouldSend(loc, last: lastSent, riders: allowedSenders.count,
+                                           lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, now: now) else { return }
         lastSent = (loc, now)
 
         let compass = heading.map { $0.trueHeading >= 0 ? $0.trueHeading : $0.magneticHeading } ?? -1
@@ -403,9 +572,10 @@ final class RideLiveLocationManager {
             speedKmh: max(0, Int(round(max(0, loc.speed) * 3.6))),
             timestamp: now.timeIntervalSince1970,
             course: course,
-            accuracy: loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil)
+            accuracy: loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil,
+            fixAge: max(0, now.timeIntervalSince(loc.timestamp)))
         Task {
-            do { try await ch.broadcast(event: "location", message: payload) }
+            do { try await self.broadcast(payload, event: "location", on: ch) }
             catch { print("⚠️ [RideLive] location send failed: \(error)") }
         }
     }
@@ -430,7 +600,7 @@ final class RideLiveLocationManager {
         defer { flushing = false }
         for event in outbox {
             do {
-                try await ch.broadcast(event: "ride_event", message: event)
+                try await broadcast(event, event: "ride_event", on: ch)
                 outbox.removeAll { $0.id == event.id }
             } catch {
                 print("⚠️ [RideLive] event not confirmed yet (will retry): \(error.localizedDescription)")

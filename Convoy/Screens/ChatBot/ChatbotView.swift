@@ -91,6 +91,8 @@ struct ChatbotView: View {
         .task { await ChatbotBackend.refresh(userId: app.backendUserId); backendLabel = ChatbotBackend.current.rawValue.uppercased() }
         // Back from the planner: if the ride was created there, close the plan in the chat.
         .onAppear { engine.noteRideCreatedIfNeeded(app: app) }
+        // Warm up GPS so "current location" / "near me" has a fix by the time the rider asks.
+        .task { LocationService.shared.requestPermission(); _ = await LocationService.shared.freshFix(timeout: 6) }
         .onChange(of: engine.isThinking) { _, thinking in
             ellisController.onChatbotThinking(isThinking: thinking)
             if !thinking, let last = engine.messages.last, last.kind == .assistant {

@@ -4,6 +4,7 @@ import MapKit
 
 enum ChatTools {
     static let allToolNames: [String] = [
+        "get_my_location", "get_weather",
         "search_places", "search_routes", "list_my_rides", "list_my_crews", "list_my_friends", "find_user",
         "suggest_checkpoints",
         "begin_ride_planning", "set_ride_companions", "set_ride_start", "set_ride_checkpoints",
@@ -13,6 +14,10 @@ enum ChatTools {
         "invite_to_ride", "post_to_crew_feed",
         "get_ride_details"
     ]
+
+    /// Tools the deployed groq-proxy-v2 doesn't accept yet (its ALLOWED_TOOLS / MAX_TOOLS). Add a new tool
+    /// here until the proxy is redeployed with it, or every V2 request carrying it is rejected.
+    static let v2Pending: Set<String> = []
 
     static let writeTools: Set<String> = [
         "join_ride", "join_crew", "send_friend_request", "create_crew", "invite_to_crew",
@@ -32,6 +37,7 @@ enum ChatTools {
     static func isNavigating(_ name: String) -> Bool { name == "finalize_ride_plan" }
 
     static let schemas: [[String: Any]] = [
+        myLocationSchema, weatherSchema,
         searchPlacesSchema, searchRoutesSchema, listMyRidesSchema, listMyCrewsSchema, listFriendsSchema,
         findUserSchema, suggestCheckpointsSchema,
         beginRideSchema, setCompanionsSchema, setStartSchema,
@@ -52,7 +58,10 @@ enum ChatTools {
 
     // MARK: - Schemas
 
-    private static let searchPlacesSchema = fn("search_places", "Find places to ride to.",
+    private static let myLocationSchema = fn("get_my_location", "Where the user is right now (area, city, coordinates). Use for 'where am I', 'near me', or distances from the user.")
+    private static let weatherSchema = fn("get_weather", "Current weather and today's high/low, wind and rain chance, with a ride verdict. Omit place for the user's current location.",
+        ["place": ["type": "string", "description": "Town or place name. Omit for the user's current location."]])
+    private static let searchPlacesSchema = fn("search_places", "Find places to ride to. Results include distance from the user when their location is known.",
         ["query": ["type": "string"],
          "category": ["type": "string", "enum": ["lake","waterfall","viewpoint","beach","forest","cafe","historical","hillRoad","hillStation","waterfront"]]])
     private static let searchRoutesSchema = fn("search_routes", "Find curated routes.",
@@ -186,6 +195,10 @@ enum ChatTools {
     static func execute(name: String, args: [String: Any], app: AppState, engine: ChatbotEngine) async -> String {
         do {
             switch name {
+            case "get_my_location":
+                return await myLocation()
+            case "get_weather":
+                return await weather(place: args["place"] as? String)
             case "search_places":
                 return await searchPlaces(query: args["query"] as? String,
                                           category: (args["category"] as? String).flatMap(PlaceCategory.init(rawValue:)))
@@ -419,7 +432,7 @@ enum ChatTools {
             engine.rideDraft = draft
             return jsonEncode([
                 "status": "needs_choice", "kind": "destination",
-                "options": options.enumerated().map { i, m in ["index": i + 1, "name": m.name, "address": m.address] },
+                "options": optionList(options),
                 "hint": "Several places match. Ask the user which one by number (1-\(options.count)). When they answer, call select_location(kind: \"destination\", index: N). Do not continue planning until they choose."
             ])
         }
@@ -429,11 +442,14 @@ enum ChatTools {
     private static func setRideStart(args: [String: Any], engine: ChatbotEngine) async -> String {
         let useCurrent = args["use_current_location"] as? Bool ?? false
         let rawLoc = (args["location"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-        let saysCurrent = ["current location", "my location", "here", "where i am"].contains(rawLoc.lowercased())
+        let saysCurrent = isCurrentLocationPhrase(rawLoc)
 
         if useCurrent || saysCurrent {
-            guard let loc = LocationService.shared.currentLocation else {
-                return jsonEncode(["error": "Current location unavailable. Ask the user to type a place name instead."])
+            guard let loc = await LocationService.shared.freshFix() else {
+                let off = !LocationService.shared.isAuthorized && LocationService.shared.authorizationStatus != .notDetermined
+                return jsonEncode(["error": off
+                    ? "Location permission is off for Convoy. Tell the user to turn it on in Settings → Convoy → Location, or type the start place."
+                    : "Couldn't get a GPS fix right now. Ask the user to type the start place (area or landmark)."])
             }
             let geocoded = await LocationService.shared.reverseGeocode(coordinate: loc.coordinate)
             let clean = geocoded.isEmpty ? "Current Location" : primaryPlaceName(geocoded)
@@ -467,7 +483,7 @@ enum ChatTools {
             engine.rideDraft.pendingStartChoices = options
             return jsonEncode([
                 "status": "needs_choice", "kind": "start",
-                "options": options.enumerated().map { i, m in ["index": i + 1, "name": m.name, "address": m.address] },
+                "options": optionList(options),
                 "hint": "Ask the user which one by number (1-\(options.count)). When they answer, call select_location(kind: \"start\", index: N)."
             ])
         }
@@ -680,10 +696,102 @@ enum ChatTools {
     private static func searchPlaces(query: String?, category: PlaceCategory?) async -> String {
         let store = DiscoverStore.shared
         await store.loadIfNeeded()
-        let results = query?.isEmpty == false
-            ? store.search(query!).places
-            : (category != nil ? store.placesNear([category!], minimum: 6).items : store.placesNear().items)
-        return jsonEncode(["places": results.prefix(5).map { ["name": $0.name, "region": $0.region] }])
+        let here = LocationService.shared.currentLocation.map { Coord($0.coordinate) }
+        var q = (query ?? "").lowercased()
+        // "near me" / "nearby" is about the rider's position, not a place name.
+        for phrase in ["near me", "nearby", "around me", "close to me", "near here"] { q = q.replacingOccurrences(of: phrase, with: "") }
+        q = q.trimmingCharacters(in: .whitespaces)
+        let saidNear = (query ?? "").lowercased() != q
+        // "waterfalls", "lakes near me", "hill station" → that category, closest first.
+        let named = category ?? PlaceCategory.allCases.first { c in
+            let words = [c.rawValue.lowercased(), c.label.lowercased()]
+            return words.contains { q.contains($0) }
+        }
+        let typeOnly = named != nil && q.split(separator: " ").count <= 3
+        var results: [DiscoverPlace]
+        if let here, saidNear || typeOnly || q.isEmpty {
+            results = store.places
+                .filter { !$0.category.isService && (named == nil || $0.category == named) }
+                .map { ($0, $0.coord.distanceKm(to: here)) }
+                .filter { $0.1 <= 400 }
+                .sorted { $0.1 < $1.1 }
+                .prefix(6).map(\.0)
+            if results.isEmpty, !q.isEmpty { results = store.search(q).places }
+        } else if !q.isEmpty {
+            results = store.search(q).places
+            if results.isEmpty, let c = named { results = store.placesNear([c], minimum: 6).items }
+        } else {
+            results = named != nil ? store.placesNear([named!], minimum: 6).items : store.placesNear().items
+        }
+        return jsonEncode([
+            "places": results.prefix(6).map { p -> [String: Any] in
+                var d: [String: Any] = ["name": p.name, "region": p.region, "type": p.category.label]
+                if let here { d["km_from_user"] = Int(p.coord.distanceKm(to: here).rounded()) }
+                return d
+            },
+            "note": here == nil ? "User location unknown; distances not available." : "km_from_user is straight-line distance; road distance is longer."
+        ])
+    }
+
+    @MainActor
+    private static func myLocation() async -> String {
+        guard let loc = await LocationService.shared.freshFix() else {
+            return jsonEncode(["error": "Location unavailable. If permission is off, the user can turn it on in Settings → Convoy → Location."])
+        }
+        let name = await LocationService.shared.reverseGeocode(coordinate: loc.coordinate)
+        return jsonEncode(["area": name.isEmpty ? "Unknown area" : name,
+                           "lat": loc.coordinate.latitude, "lon": loc.coordinate.longitude,
+                           "accuracy_m": Int(loc.horizontalAccuracy)])
+    }
+
+    @MainActor
+    private static func weather(place: String?) async -> String {
+        let name: String, coord: Coord
+        let p = (place ?? "").trimmingCharacters(in: .whitespaces)
+        if p.isEmpty || isCurrentLocationPhrase(p) {
+            guard let loc = await LocationService.shared.freshFix() else {
+                return jsonEncode(["error": "Location unavailable. Ask which town to check the weather for."])
+            }
+            coord = Coord(loc.coordinate)
+            let g = await LocationService.shared.reverseGeocode(coordinate: loc.coordinate)
+            name = g.isEmpty ? "your location" : g
+        } else {
+            let opts = await DestinationResolver.search(p, purpose: .destination)
+            guard let first = DestinationResolver.nearestFirst(opts).first else {
+                return jsonEncode(["error": "Couldn't find \(p). Ask for a more specific place."])
+            }
+            coord = first.coord; name = first.address.isEmpty ? first.name : "\(first.name), \(first.address)"
+        }
+        guard let w = await WeatherService.now(at: coord) else {
+            return jsonEncode(["error": "Weather service didn't respond. Try again in a moment."])
+        }
+        var d: [String: Any] = ["place": name, "temp_c": Int(w.temperature.rounded()), "condition": "\(w.kind)",
+                                "ride_verdict": w.verdict == .go ? "good to ride" : w.verdict == .care ? "ride with care" : "better to wait"]
+        if let v = w.feelsLike { d["feels_like_c"] = Int(v.rounded()) }
+        if let v = w.windKmh { d["wind_kmh"] = Int(v.rounded()) }
+        if let v = w.rainChance { d["rain_chance_pct"] = v }
+        if let v = w.high { d["high_c"] = Int(v.rounded()) }
+        if let v = w.low { d["low_c"] = Int(v.rounded()) }
+        return jsonEncode(d)
+    }
+
+    @MainActor
+    private static func optionList(_ options: [LocationOption]) -> [[String: Any]] {
+        let here = LocationService.shared.currentLocation.map { Coord($0.coordinate) }
+        return options.enumerated().map { i, m in
+            var d: [String: Any] = ["index": i + 1, "name": m.name, "address": m.address]
+            if let here { d["km_from_user"] = Int(m.coord.distanceKm(to: here).rounded()) }
+            return d
+        }
+    }
+
+    /// "my current location", "from here", "where I am now" …
+    nonisolated static func isCurrentLocationPhrase(_ s: String) -> Bool {
+        let t = " " + s.lowercased().replacingOccurrences(of: "curent", with: "current") + " "
+        if ["current location", "my location", "current position", "my position", "where i am", "where i'm",
+            "my place", "current loc", "gps", "live location"].contains(where: t.contains) { return true }
+        let bare = t.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: .punctuationCharacters)
+        return ["here", "from here", "right here", "current", "me", "my current", "home now"].contains(bare)
     }
 
     @MainActor

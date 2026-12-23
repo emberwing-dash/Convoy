@@ -73,7 +73,7 @@ enum ChatToolSelector {
     static let crews: Set<String> = ["list_my_crews", "create_crew", "join_crew", "invite_to_crew", "find_user"]
     static let social: Set<String> = ["find_user", "send_friend_request", "list_my_friends"]
     static let rides: Set<String> = ["list_my_rides", "get_ride_details", "join_ride", "invite_to_ride", "post_to_crew_feed"]
-    static let general: Set<String> = ["list_my_rides", "search_places", "begin_ride_planning", "get_ride_details"]
+    static let general: Set<String> = ["list_my_rides", "search_places", "begin_ride_planning", "get_ride_details", "get_my_location", "get_weather"]
 
     static func select(lastUserText: String, draft: RidePlanDraft) -> Set<String> {
         let t = " " + lastUserText.lowercased() + " "
@@ -89,6 +89,9 @@ enum ChatToolSelector {
         if has([" ride", " trip", " plan", " go to", "visit", " route", "weekend", "travel"]) { tools.formUnion(startPlanning) }
         if has([" place", "lake", "waterfall", "beach", "cafe", "viewpoint", "scenic", " near", "explore", "suggest"]) { tools.formUnion(discovery) }
         if has(["cancel", "start over", "never mind", "nevermind"]), draft.isActive { tools.insert("cancel_ride_planning") }
+        if has(["weather", "rain", "temperature", "forecast", " hot", " cold", "wind", "climate"]) { tools.insert("get_weather") }
+        if has(["where am i", "my location", "current location", "near me", "nearby", "around me", "how far", " km"]) { tools.insert("get_my_location") }
+        if has(["near me", "nearby", "around me"]) { tools.formUnion(discovery) }
         if tools.isEmpty { tools = general }
         return tools
     }

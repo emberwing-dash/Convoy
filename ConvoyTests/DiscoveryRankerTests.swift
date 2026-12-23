@@ -143,7 +143,7 @@ import Testing
 
     @Test func originSelectionChangesEstimates() async throws {
         let places = try await repo.places(PlaceQuery(limit: 500)).items
-        let routing = MockRoutingProvider()
+        let routing = RegionalRoutingProvider()
         let fromChennai = await routing.estimates(from: DiscoveryOrigin(name: "Chennai", coord: Coord(lat: 13.0827, lon: 80.2707)), to: places)
         #expect(fromChennai["shore-temple"]?.distanceM == 58_000)
         let fromBengaluru = await routing.estimates(from: DiscoveryOrigin(name: "Bengaluru", coord: Coord(lat: 12.9716, lon: 77.5946)), to: places)

@@ -45,6 +45,12 @@ final class SocialStore {
     /// Called when a notification arrives over Realtime (falls back to refreshing the inbox only).
     var onLiveEvent: (() async -> Void)?
 
+    /// The server changed something about my rides (called once for a burst of changes).
+    var onRidesChanged: (() async -> Void)?
+    private var ridesChannel: RealtimeChannelV2?
+    private var ridesListenTasks: [Task<Void, Never>] = []
+    private var ridesReloadTask: Task<Void, Never>?
+
     private var userId: UUID?
     private var channel: RealtimeChannelV2?
     private var listenTask: Task<Void, Never>?
@@ -87,9 +93,55 @@ final class SocialStore {
         }
         do { try await bc.subscribeWithError() }
         catch { print("[Social] leaderboard realtime subscribe failed: \(error)") }
+        await listenToMyRides(userId, client: client)
+    }
+
+    /// My own private topic: "your rides changed" / "someone needs help". No data, just a reason to refresh.
+    private func listenToMyRides(_ userId: UUID, client: SupabaseClient) async {
+        let topic = "user_rides_\(userId.uuidString.lowercased())"
+        await client.realtimeV2.setAuth()
+        let ch = client.channel(topic) { $0.isPrivate = true }
+        let rides = ch.broadcastStream(event: "rides_changed"), sos = ch.broadcastStream(event: "sos_changed")
+        let status = ch.statusChange
+        ridesChannel = ch
+        ridesListenTasks = [
+            Task { [weak self] in
+                // Nothing sent while this phone was offline is delivered later: after a rejoin, ask.
+                var joined = false
+                for await s in status where s == .subscribed {
+                    if joined { self?.scheduleRidesReload(); await SOSAlertStore.shared.refresh() }
+                    joined = true
+                }
+            },
+            Task { [weak self] in for await _ in rides { self?.scheduleRidesReload() } },
+            Task { for await _ in sos { await SOSAlertStore.shared.refresh() } },
+        ]
+        do { try await ch.subscribeWithError() }
+        catch {
+            // Older server or no connection: pushes, the inbox and opening the app still refresh the rides.
+            print("[Social] my-rides subscribe failed: \(error)")
+            ridesListenTasks.forEach { $0.cancel() }; ridesListenTasks = []
+            await client.removeChannel(ch)
+            if ridesChannel === ch { ridesChannel = nil }
+        }
+    }
+
+    private func scheduleRidesReload() {
+        guard ridesReloadTask == nil else { return }
+        ridesReloadTask = Task { [weak self] in
+            // A little random delay: on a big ride every phone hears this at the same moment.
+            try? await Task.sleep(for: .milliseconds(Int.random(in: 300...1_800)))
+            guard let self, !Task.isCancelled else { return }
+            self.ridesReloadTask = nil
+            await self.onRidesChanged?()
+        }
     }
 
     func stop() async {
+        ridesListenTasks.forEach { $0.cancel() }; ridesListenTasks = []
+        ridesReloadTask?.cancel(); ridesReloadTask = nil
+        if let ridesChannel { await SupabaseManager.shared.client.removeChannel(ridesChannel) }
+        ridesChannel = nil
         listenTask?.cancel(); listenTask = nil
         if let channel { await SupabaseManager.shared.client.removeChannel(channel) }
         channel = nil
@@ -203,8 +255,9 @@ final class SocialStore {
 
     /// Sends a join request from the feed and updates the card in place.
     func requestToJoin(_ ride: OpenRide, note: String?) async throws {
-        _ = try await repo.requestToJoin(rideId: ride.rideId, note: note, viaFeed: true)
-        setMyRequest(.pending, rideId: ride.rideId)
+        // nil: I had an invitation to this ride, and asking accepted it.
+        let id = try await repo.requestToJoin(rideId: ride.rideId, note: note, viaFeed: true)
+        setMyRequest(id == nil ? .accepted : .pending, rideId: ride.rideId)
     }
 
     func cancelRequest(rideId: UUID) async throws {

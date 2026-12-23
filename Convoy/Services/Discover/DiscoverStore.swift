@@ -41,12 +41,8 @@ final class DiscoverStore {
          cacheFile: URL = URL.cachesDirectory.appending(path: "discover-catalogue.json")) {
         let defaultRepo = SupabaseDiscoverRepository()
         self.repo = repo ?? defaultRepo
-        #if DEBUG
-        self.routing = routing ?? MockRoutingProvider()
-        #else
-        let empty = EmptyDiscoverRepository()
-        self.routing = routing ?? empty
-        #endif
+        // Same estimator in Debug and Release, so riders see ride times in the shipped app.
+        self.routing = routing ?? RegionalRoutingProvider()
         self.history = history
         self.defaults = defaults
         self.cacheFile = cacheFile

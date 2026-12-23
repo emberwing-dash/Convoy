@@ -228,6 +228,12 @@ enum InboxKind: String, Sendable {
     case rideStarted = "ride_started"
     case rideCompleted = "ride_completed"
     case rideCancelled = "ride_cancelled"
+    /// A rider confirmed they got home after the ride (server push; shows as a ride update).
+    case rideReachedHome = "ride_reached_home"
+    case rideInviteAccepted = "ride_invite_accepted"
+    case rideMemberLeft = "ride_member_left"
+    case rideMemberRemoved = "ride_member_removed"
+    case sosResolved = "sos_resolved"
     case sos = "sos"
     case newPost = "new_post"
     case achievement = "achievement"
@@ -244,6 +250,19 @@ struct InboxItem: Identifiable, Hashable, Sendable {
     var rideTitle: String?
     var postId: UUID?
     var iFollowActor: Bool
+
+    /// The text for the list; some ride events come without one.
+    var line: String {
+        guard body.isEmpty else { return body }
+        let who = actor?.name ?? "A rider", ride = rideTitle ?? "your ride"
+        switch kind {
+        case .rideInviteAccepted: return "\(who) accepted your invitation to \(ride)."
+        case .rideMemberLeft: return "\(who) left \(ride)."
+        case .rideMemberRemoved: return "You're no longer on \(ride)."
+        case .sosResolved: return "\(who) is safe and cancelled their SOS."
+        default: return body
+        }
+    }
 }
 
 struct RiderProfile: Hashable, Sendable {

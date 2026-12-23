@@ -14,9 +14,12 @@ struct RideCountdownView: View {
         Text(timeLeft)
             .onAppear { startTimer() }
             .onDisappear { timer?.invalidate() }
+            // The timer keeps the time it was started with, so a changed departure needs a new one.
+            .onChange(of: departs) { startTimer() }
     }
 
     private func startTimer() {
+        timer?.invalidate()
         updateTime()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             updateTime()
@@ -60,6 +63,8 @@ struct RideDetailsView: View {
     @State private var changingCover = false
     /// Glass "Invite riders" sheet.
     @State private var showInvite = false
+    @State private var leaveFailed = false
+    @State private var showMeetup = false
     /// Hero's offset inside the scroll view; drives the top bar's backdrop.
     @State private var heroMinY: CGFloat = 0
 
@@ -97,6 +102,9 @@ struct RideDetailsView: View {
 
                     VStack(spacing: 16) {
                         stats(ride: ride)
+                        if !app.isFinished(ride) && !ride.isSolo && ride.resolvedMeetupLocation != nil && app.rideStage(ride) != .live && app.rideStage(ride) != .ridingHere {
+                            meetupCard(ride: ride)
+                        }
                         if organisedByYou && !app.isFinished(ride) {
                             crewFeedCard(ride: ride)
                         }
@@ -159,6 +167,16 @@ struct RideDetailsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .background(SwipeBackEnabler())
         .sheet(isPresented: $showInvite) { InviteRidersSheet(ride: ride) }
+        .sheet(isPresented: $showMeetup) {
+            MeetupSheetView(ride: ride) {
+                Task {
+                    if await ActiveRideSession.shared.startOfficialRide(rideId: ride.id, app: app) {
+                        app.startRide(id: ride.id)
+                        app.push(.rideStart)
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showEditSheet) { RideEditSheet(ride: ride) { showEditSheet = false } }
         .sheet(isPresented: $openingToCrew) {
             NavigationStack {
@@ -169,19 +187,68 @@ struct RideDetailsView: View {
             }
             .presentationDragIndicator(.visible)
         }
-        .confirmationDialog("Delete this ride?",
+        .confirmationDialog(organisedByYou ? "Delete this ride?" : "Leave this ride?",
                             isPresented: Binding(get: { rideToDelete != nil }, set: { if !$0 { rideToDelete = nil } }),
                             titleVisibility: .visible) {
-            Button(organisedByYou ? "Delete ride" : "Remove ride", role: .destructive) {
+            Button(organisedByYou ? "Delete ride" : "Leave ride", role: .destructive) {
                 if let id = rideToDelete?.id {
-                    Task { organisedByYou ? await app.deleteRide(id) : app.hideRide(id) }
+                    Task { if organisedByYou { await app.deleteRide(id) } else if !(await app.leaveRide(id)) { leaveFailed = true } }
                 }
             }
             Button("Cancel", role: .cancel) { rideToDelete = nil }
         } message: {
             Text(organisedByYou ? "This permanently deletes the ride for everyone on it."
-                                : "It disappears from your rides on this phone. The ride itself isn't changed.")
+                                : "You give up your place, and the organiser is told. The others stop seeing you on the live map.")
         }
+        .alert("Couldn't leave the ride", isPresented: $leaveFailed) { Button("OK", role: .cancel) {} } message: {
+            Text(app.lastSocialError ?? "Check your connection and try again.")
+        }
+    }
+
+    // MARK: - Meetup coordination card
+
+    private func meetupCard(ride: Ride) -> some View {
+        let manager = MeetupManager.shared
+        let meetup = manager.rideId == ride.id ? manager.meetup : ride.resolvedMeetupLocation
+        let summary = manager.rideId == ride.id ? manager.summary : MeetupManager.Summary()
+        let subtitle: String = {
+            if manager.rideId == ride.id, summary.arrived + summary.ready > 0 {
+                return "\(summary.ready) ready · \(summary.arrived) arrived · navigate independently"
+            }
+            return "Navigate to \(meetup?.name ?? "meeting point") and check in"
+        }()
+        let sharing = manager.rideId == ride.id && manager.locationSharingEnabled && ActiveRideSession.shared.isMeetupActive
+
+        return HStack(spacing: 14) {
+            IconBadge(symbol: "mappin.and.ellipse", color: Hue.sky, size: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Meetup").cvText(15, .semibold, inter: true)
+                Text(subtitle).cvText(12, color: CV.text.opacity(0.55), inter: true).lineLimit(1)
+                if sharing {
+                    // Always visible while the live position is shown, with a one-tap way to stop.
+                    Button { Task { await ActiveRideSession.shared.setMeetupLocationSharing(false) } } label: {
+                        Label("Sharing location · Stop", systemImage: "location.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Hue.sage)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Sharing your live location. Stop sharing")
+                }
+            }
+            Spacer()
+            Button { showMeetup = true } label: {
+                Text("Open")
+                    .cvText(13, .semibold, color: CV.onAccent, inter: true)
+                    .padding(.horizontal, 16)
+                    .frame(height: 34)
+                    .background(Hue.sky, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Hue.sky.opacity(0.28), lineWidth: 1))
     }
 
     // MARK: - Crew feed (admin)

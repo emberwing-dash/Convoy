@@ -225,28 +225,32 @@ struct MonthSummaryCard: View {
             Text("THIS MONTH · \(monthName.uppercased())")
                 .font(.system(size: 12, weight: .semibold)).tracking(0.8)
                 .foregroundStyle(CV.muted)
+                .padding(.horizontal, 4)
 
-            VStack(spacing: 16) {
-                HStack(spacing: 18) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .center, spacing: 18) {
                     ring
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline, spacing: 16) {
-                            stat(String(format: km >= 100 ? "%.0f" : "%.1f", km), "km")
-                            stat("\(thisMonth.count)", thisMonth.count == 1 ? "ride" : "rides")
+                    VStack(alignment: .leading, spacing: 12) {
+                        stat(String(format: km >= 100 ? "%.0f" : "%.1f", km), "km")
+                        HStack(spacing: 0) {
+                            miniStat("\(thisMonth.filter { $0.distanceKm > 0 }.count)", "Rides")
+                            Rectangle().fill(CV.separator).frame(width: 1, height: 28).padding(.horizontal, 14)
+                            miniStat(Self.duration(movingS), "Saddle time")
                         }
-                        Text(Self.duration(movingS) + " riding")
-                            .font(.system(size: 13, weight: .medium)).foregroundStyle(CV.muted)
-                        pacePill
                     }
                     Spacer(minLength: 0)
                 }
+
+                pacePill
 
                 Rectangle().fill(CV.separator).frame(height: 1)
 
                 HStack(spacing: 0) {
                     metric("gauge.with.dots.needle.67percent", "Top", topSpeed > 0 ? "\(Int(topSpeed.rounded())) km/h" : "—")
-                    metric("arrow.left.and.right", "Longest", longest > 0 ? String(format: "%.0f km", longest) : "—")
-                    metric("speedometer", "Best avg", bestAvg > 0 ? "\(Int(bestAvg.rounded())) km/h" : "—")
+                    Rectangle().fill(CV.separator).frame(width: 1, height: 34)
+                    metric("arrow.left.and.right", "Longest", longest > 0 ? String(format: "%.0f km", longest) : "—").padding(.leading, 14)
+                    Rectangle().fill(CV.separator).frame(width: 1, height: 34)
+                    metric("speedometer", "Best avg", bestAvg > 0 ? "\(Int(bestAvg.rounded())) km/h" : "—").padding(.leading, 14)
                 }
 
                 Button(action: onLeaderboard) {
@@ -268,21 +272,32 @@ struct MonthSummaryCard: View {
         }
     }
 
+    /// Distance against last month. With no last month to compare, the ring shows how much of
+    /// this month has gone by, so it is never a meaningless "0% best".
     private var ring: some View {
-        ZStack {
+        let dayFrac = Double(cal.component(.day, from: now)) / Double(cal.range(of: .day, in: .month, for: now)?.count ?? 30)
+        let value = lastKm > 0 ? progress : dayFrac
+        return ZStack {
             Circle().stroke(Color.white.opacity(0.08), lineWidth: 8)
-            Circle().trim(from: 0, to: progress)
-                .stroke(CV.text, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+            Circle().trim(from: 0, to: value)
+                .stroke(lastKm > 0 ? CV.text : Color.white.opacity(0.35), style: StrokeStyle(lineWidth: 8, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.easeOut(duration: 0.8), value: progress)
+                .animation(.easeOut(duration: 0.8), value: value)
             VStack(spacing: 0) {
-                Text(lastKm > 0 ? "\(Int((km / lastKm * 100).rounded()))%" : (km > 0 ? "New" : "0%"))
-                    .font(.system(size: 18, weight: .bold)).monospacedDigit().foregroundStyle(CV.text)
-                Text(lastKm > 0 ? "of \(lastMonthShort)" : "best")
+                Text(lastKm > 0 ? "\(Int((km / lastKm * 100).rounded()))%" : "\(cal.component(.day, from: now))")
+                    .font(.system(size: 20, weight: .bold)).monospacedDigit().foregroundStyle(CV.text)
+                Text(lastKm > 0 ? "of \(lastMonthShort)" : "days in")
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(CV.muted)
             }
         }
-        .frame(width: 86, height: 86)
+        .frame(width: 88, height: 88)
+    }
+
+    private func miniStat(_ value: String, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(value).font(.system(size: 17, weight: .semibold)).monospacedDigit().foregroundStyle(CV.text)
+            Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(CV.muted)
+        }
     }
 
     @ViewBuilder private var pacePill: some View {
@@ -298,8 +313,13 @@ struct MonthSummaryCard: View {
             .padding(.horizontal, 10).frame(height: 26)
             .background((ahead ? CV.success : Color.white).opacity(0.1), in: Capsule())
         } else {
-            Text("No rides recorded yet")
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(CV.muted)
+            HStack(spacing: 6) {
+                Image(systemName: "flag.checkered").font(.system(size: 11, weight: .semibold)).foregroundStyle(PX.accent)
+                Text("No rides yet this month").font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(CV.muted)
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(Color.white.opacity(0.06), in: Capsule())
         }
     }
 

@@ -1,4 +1,5 @@
-// LevelView.swift — your level: the Ellis mascot on its pad, XP progress, where XP comes from,
+// LevelView.swift — your level: the mascot in its tier's outfit (a new outfit every 20 levels,
+// shown on the milestone path), XP progress, where XP comes from,
 // how to earn more (the real Ride Score rules) and an XP history of rides and achievements.
 import SwiftUI
 
@@ -6,6 +7,7 @@ struct LevelView: View {
     @Environment(AppState.self) private var app
     @State private var progress = RiderProgress.shared
     @State private var scrollY: CGFloat = 0
+    @State private var previewTier: RiderTier?
 
     private var s: LevelSummary { progress.summary ?? LevelSummary() }
 
@@ -70,7 +72,11 @@ struct LevelView: View {
             .overlay(Capsule().strokeBorder(PX.accent.opacity(0.35), lineWidth: 1))
             .padding(.top, 10)
 
-            MascotHero(size: 180).padding(.top, 6)
+            MilestonePath(level: s.level, selected: $previewTier.animation(.spring(response: 0.45, dampingFraction: 0.8)))
+                .padding(.top, 14)
+                .zIndex(1)                          // milestones stay tappable above the rider
+            RiderHero(level: s.level, xp: s.xp, preview: previewTier)
+                .padding(.top, -56)
         }
         .frame(maxWidth: .infinity)
     }
